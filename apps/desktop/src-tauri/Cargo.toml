@@ -1,0 +1,28 @@
+[package]
+name = "magic-pointer-desktop"
+version = "0.1.0"
+description = "Magic Pointer cross-platform Tauri overlay and OS bridge"
+edition = "2021"
+
+[lib]
+name = "magic_pointer_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+tauri = { version = "2", features = [], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
+rdev = { version = "0.5", optional = true }
+enigo = { version = "0.3", default-features = false, features = ["x11rb"] }
+xcap = { version = "0.3", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [], optional = true }
+
+[features]
+default = []
+tauri-app = ["dep:tauri", "dep:tauri-build"]
+global-hook = ["dep:rdev"]
+native-capture = ["dep:xcap"]
+desktop-full = ["tauri-app", "global-hook", "native-capture"]
