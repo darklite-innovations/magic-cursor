@@ -16,6 +16,9 @@ dependencies = [
     "pillow",
     "keyring",
     "httpx",
+    "google-genai",
+    "openai",
+    "anthropic",
     "pytest",
     "pytest-asyncio",
 ]
