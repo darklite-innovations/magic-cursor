@@ -61,9 +61,15 @@ _TERMINAL_APP_SUBSTRINGS: tuple[str, ...] = (
 _RISKY_KEYWORD_RE = re.compile(
     r"(?:"
     r"\b(?:send|sending|sent|submit|submitting|submitted|delete|deleting|deleted|deletion|"
-    r"remove|removing|removed|removal|pay|paying|paid|payment|payments|payout|"
-    r"purchase|purchasing|purchased|sudo|chmod|chown|mkfs|killall|pkill|shutdown|reboot)\b"
+    r"remove|removing|removed|removal|erase|erasing|wipe|wiping|shred|unlink|empty\s+trash|"
+    r"pay|paying|paid|payment|payments|payout|checkout|check\s+out|billing|credit\s+card|"
+    r"bank\s+transfer|wire\s+transfer|place\s+order|confirm\s+order|complete\s+purchase|"
+    r"purchase|purchasing|purchased|buy|buying|subscribe|subscription|unsubscribe|"
+    r"book|booking|reserve|reservation|confirm\s+booking|cancel\s+booking|negotiate|make\s+offer|"
+    r"sudo|chmod|chown|mkfs|fdisk|killall|pkill|shutdown|reboot|format\s+disk|"
+    r"drop\s+table|drop\s+database|truncate\s+table|git\s+push\s+--force|push\s+-f)\b"
     r"|(?:^|[;\s|&`$(])rm(?:\s|$)"
+    r"|(?:^|[;\s|&`$(])dd(?:\s+if=|\s+of=)"
     r")",
     re.IGNORECASE,
 )

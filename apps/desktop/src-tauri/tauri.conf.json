@@ -32,7 +32,10 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": "all"
+    "active": true,
+    "targets": ["deb", "appimage", "dmg", "nsis", "msi"],
+    "category": "Productivity",
+    "shortDescription": "Local-first AI Magic Pointer and autonomous browser/OS companion",
+    "longDescription": "Cross-platform floating AI cursor and keyboard overlay combining a from-scratch PyTorch vision-action policy with BYOK background agents and strict safety confirmations."
   }
 }

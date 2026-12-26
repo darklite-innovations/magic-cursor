@@ -1,0 +1,32 @@
+name: magic-pointer
+base: core22
+version: "0.1.0"
+summary: Local-first AI Magic Pointer and autonomous browser/OS companion
+description: |
+  Cross-platform floating AI cursor and keyboard overlay inspired by DeepMind's
+  Magic Pointer and browser automation workflows. Combines a from-scratch PyTorch
+  vision-action policy with BYOK background agents and strict confirmations for
+  paying, shell commands, and deleting.
+
+grade: devel
+confinement: classic
+# Note: OS-wide cursor capture, global hotkeys, and synthetic input require classic
+# confinement (or strict + x11/wayland/desktop/input interfaces where permitted).
+
+apps:
+  magic-pointer:
+    command: bin/magic-pointer
+    desktop: share/applications/magic-pointer.desktop
+
+parts:
+  desktop-app:
+    plugin: dump
+    source: apps/desktop/src-tauri/target/release/bundle/appimage
+    # Build the Tauri release binary first on a Linux host with:
+    #   cd apps/desktop && npm run build
+    #   cd apps/desktop/src-tauri && cargo build --release --features desktop-full
+    stage-packages:
+      - libwebkit2gtk-4.1-0
+      - libgtk-3-0
+      - python3
+      - python3-venv
