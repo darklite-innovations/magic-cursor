@@ -10,7 +10,14 @@ from starlette.websockets import WebSocketDisconnect
 from magic_daemon.exclusions import ExclusionRules
 from magic_daemon.protocol import ActionType, NormalizedPoint, ProposedAction, ServerMessage
 from magic_daemon.safety import classify_action_risk
-from magic_daemon.server import DEFAULT_HOST, bind_loopback_host, create_app
+from magic_daemon.server import (
+    CHECKPOINT_DIR_ENV,
+    DEFAULT_HOST,
+    SESSION_TOKEN_ENV,
+    bind_loopback_host,
+    create_app,
+    create_app_from_env,
+)
 
 
 def test_safety_classifier_flags_destructive_and_terminal_actions():
@@ -360,3 +367,29 @@ def test_loopback_binding_and_ws_qa_and_malformed_json():
         assert ans_msg.type == "answer"
         assert ans_msg.requires_confirmation is False
         assert ans_msg.actions[0].action_type == ActionType.ANSWER
+
+
+def test_create_app_from_env_requires_token_and_serves_health_and_auth(monkeypatch, tmp_path):
+    monkeypatch.delenv(SESSION_TOKEN_ENV, raising=False)
+    with pytest.raises(RuntimeError, match=SESSION_TOKEN_ENV):
+        create_app_from_env()
+
+    monkeypatch.setenv(SESSION_TOKEN_ENV, "env-session-secret")
+    monkeypatch.setenv(CHECKPOINT_DIR_ENV, str(tmp_path / "ckpts"))
+    app = create_app_from_env()
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok", "aborted": False}
+
+    unauth = client.post(
+        "/summon",
+        json={
+            "prompt": "hi",
+            "app_name": "Code",
+            "window_title": "a.py",
+            "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+        },
+    )
+    assert unauth.status_code == 401

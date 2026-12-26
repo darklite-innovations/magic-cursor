@@ -8,6 +8,8 @@ from contextlib import suppress
 import hmac
 import io
 import json
+import os
+from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
@@ -15,13 +17,24 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, ValidationError
 import uvicorn
 
+from magic_daemon.agents.base import SecretVault
+from magic_daemon.agents.openclaw_bridge import OpenClawBridge
+from magic_daemon.agents.providers import (
+    ClaudeAdapter,
+    CustomOpenAICompatAdapter,
+    GeminiAdapter,
+    OpenAIAdapter,
+)
 from magic_daemon.agents.router import HybridRouter
 from magic_daemon.exclusions import ExclusionRules, is_excluded
-from magic_daemon.models.magic_policy import PATCH_SIZE
+from magic_daemon.models.magic_policy import PATCH_SIZE, PolicyInferenceEngine
 from magic_daemon.protocol import ActionType, ClientMessage, NormalizedPoint, ProposedAction, ServerMessage
 from magic_daemon.safety import classify_action_risk
 
 DEFAULT_HOST = "127.0.0.1"
+SESSION_TOKEN_ENV = "MAGIC_POINTER_SESSION_TOKEN"
+CHECKPOINT_DIR_ENV = "MAGIC_POINTER_CHECKPOINT_DIR"
+DEVICE_ENV = "MAGIC_POINTER_DEVICE"
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
@@ -360,6 +373,40 @@ def create_app(
                     await active_task
 
     return app
+
+
+def create_app_from_env() -> FastAPI:
+    """Zero-argument ASGI factory for uvicorn reading config strictly from env vars."""
+    session_token = os.environ.get(SESSION_TOKEN_ENV, "").strip()
+    if not session_token:
+        raise RuntimeError(f"{SESSION_TOKEN_ENV} environment variable must be set")
+
+    checkpoint_dir_env = os.environ.get(CHECKPOINT_DIR_ENV, "").strip()
+    checkpoint_dir = (
+        Path(checkpoint_dir_env)
+        if checkpoint_dir_env
+        else Path.home() / ".local" / "share" / "magic-pointer" / "checkpoints"
+    )
+    device = os.environ.get(DEVICE_ENV, "cpu").strip() or "cpu"
+
+    vault = SecretVault()
+    adapters = {
+        "gemini": GeminiAdapter(vault=vault),
+        "openai": OpenAIAdapter(vault=vault),
+        "claude": ClaudeAdapter(vault=vault),
+        "custom": CustomOpenAICompatAdapter(vault=vault),
+        "ollama": CustomOpenAICompatAdapter(vault=vault, provider_name="ollama"),
+    }
+    router = HybridRouter(
+        local_policy=PolicyInferenceEngine(checkpoint_dir=checkpoint_dir, device=device),
+        adapters=adapters,
+        openclaw=OpenClawBridge(),
+    )
+    return create_app(
+        session_token=session_token,
+        router=router,
+        rules=ExclusionRules.defaults(),
+    )
 
 
 def run_server(

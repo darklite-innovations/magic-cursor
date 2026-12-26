@@ -40,7 +40,7 @@ pub struct AppState {
     pub daemon_manager: Arc<DaemonManager>,
     pub wiggle_detector: Mutex<WiggleDetector>,
     pub os_bridge: Box<dyn OsBridge>,
-    pub click_through: AtomicBool,
+    pub click_through: Arc<AtomicBool>,
     pub wayland: Option<WaylandCapability>,
 }
 
@@ -59,7 +59,7 @@ impl AppState {
             daemon_manager,
             wiggle_detector: Mutex::new(WiggleDetector::default()),
             os_bridge,
-            click_through: AtomicBool::new(true), // strict idle click-through
+            click_through: Arc::new(AtomicBool::new(true)), // strict idle click-through
             wayland,
         }
     }
@@ -254,16 +254,30 @@ mod tauri_app {
                 .set_daemon_target(info.port, info.token);
         }
 
-        #[cfg(feature = "global-hook")]
-        let _esc_hook = panic::start_esc_panic_hook(Arc::clone(&state.panic_controller));
+        let panic_controller = Arc::clone(&state.panic_controller);
+        let click_through = Arc::clone(&state.click_through);
 
         tauri::Builder::default()
             .manage(state)
-            .setup(|app| {
+            .setup(move |app| {
                 if let Some(window) = app.get_webview_window("overlay") {
                     // Enforce strict idle click-through immediately at launch.
                     let _ = window.set_ignore_cursor_events(true);
                 }
+
+                // Restore strict idle click-through whenever global Esc abort fires.
+                let handle = app.handle().clone();
+                let click_through_flag = Arc::clone(&click_through);
+                panic_controller.set_callback(move || {
+                    click_through_flag.store(true, Ordering::SeqCst);
+                    if let Some(window) = handle.get_webview_window("overlay") {
+                        let _ = window.set_ignore_cursor_events(true);
+                    }
+                });
+
+                #[cfg(feature = "global-hook")]
+                let _ = panic::start_esc_panic_hook(Arc::clone(&panic_controller));
+
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![

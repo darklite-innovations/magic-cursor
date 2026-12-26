@@ -12,7 +12,7 @@ pub const DEFAULT_LOOPBACK_HOST: &str = "127.0.0.1";
 pub const SESSION_TOKEN_ENV: &str = "MAGIC_POINTER_SESSION_TOKEN";
 pub const DAEMON_HOST_ENV: &str = "MAGIC_POINTER_HOST";
 pub const DAEMON_PORT_ENV: &str = "MAGIC_POINTER_PORT";
-pub const DEFAULT_UVICORN_TARGET: &str = "magic_daemon.server:app";
+pub const DEFAULT_UVICORN_TARGET: &str = "magic_daemon.server:create_app_from_env";
 const TOKEN_BYTES: usize = 32;
 
 /// Connection and lifecycle metadata exposed to the overlay frontend.
@@ -121,6 +121,7 @@ pub fn build_launch_spec(
                 "-m".to_string(),
                 "uvicorn".to_string(),
                 DEFAULT_UVICORN_TARGET.to_string(),
+                "--factory".to_string(),
                 "--host".to_string(),
                 DEFAULT_LOOPBACK_HOST.to_string(),
                 "--port".to_string(),
@@ -133,6 +134,7 @@ pub fn build_launch_spec(
                 "run".to_string(),
                 "uvicorn".to_string(),
                 DEFAULT_UVICORN_TARGET.to_string(),
+                "--factory".to_string(),
                 "--host".to_string(),
                 DEFAULT_LOOPBACK_HOST.to_string(),
                 "--port".to_string(),
@@ -227,7 +229,34 @@ impl DaemonManager {
         info_guard.clone()
     }
 
-    /// Launches the daemon process on `127.0.0.1:<free_port>` if not already running.
+    /// Resolves the exact launch specification reusing the port selected in `new()`
+    /// (only allocating a fresh ephemeral port if the stored port is `0`).
+    pub fn launch_spec(&self) -> Result<DaemonLaunchSpec, DaemonError> {
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (existing_port, token) = {
+            let info_guard = self.info.lock().unwrap_or_else(|e| e.into_inner());
+            (info_guard.port, info_guard.token.clone())
+        };
+        let port = if existing_port > 0 {
+            existing_port
+        } else {
+            match config.port {
+                Some(p) if p > 0 => p,
+                _ => find_free_loopback_port()?,
+            }
+        };
+        if port != existing_port {
+            let mut info_guard = self.info.lock().unwrap_or_else(|e| e.into_inner());
+            *info_guard = make_daemon_info(port, token.clone(), info_guard.running);
+        }
+        Ok(build_launch_spec(&config, port, &token))
+    }
+
+    /// Launches the daemon process on `127.0.0.1:<port>`, reusing the port selected in `new()`.
     pub fn start(&self) -> Result<DaemonInfo, DaemonError> {
         let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(child) = child_guard.as_mut() {
@@ -239,21 +268,7 @@ impl DaemonManager {
             *child_guard = None;
         }
 
-        let config = self
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let port = match config.port {
-            Some(p) if p > 0 => p,
-            _ => find_free_loopback_port()?,
-        };
-        let token = {
-            let info_guard = self.info.lock().unwrap_or_else(|e| e.into_inner());
-            info_guard.token.clone()
-        };
-
-        let spec = build_launch_spec(&config, port, &token);
+        let spec = self.launch_spec()?;
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.current_dir)
@@ -267,10 +282,9 @@ impl DaemonManager {
         let child = cmd.spawn()?;
         *child_guard = Some(child);
 
-        let updated = make_daemon_info(port, token, true);
         let mut info_guard = self.info.lock().unwrap_or_else(|e| e.into_inner());
-        *info_guard = updated.clone();
-        Ok(updated)
+        info_guard.running = true;
+        Ok(info_guard.clone())
     }
 
     /// Stops the daemon subprocess if running.
@@ -334,6 +348,7 @@ mod tests {
                 "run",
                 "uvicorn",
                 DEFAULT_UVICORN_TARGET,
+                "--factory",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -371,5 +386,23 @@ mod tests {
         assert_eq!(info.http_url, format!("http://127.0.0.1:{}", info.port));
         assert_eq!(info.ws_url, format!("ws://127.0.0.1:{}/ws", info.port));
         assert!(!info.running);
+    }
+
+    #[test]
+    fn test_daemon_manager_reuses_port_between_new_and_launch_spec() {
+        let manager = DaemonManager::new(DaemonLaunchConfig::default()).unwrap();
+        let info = manager.info();
+        let spec = manager.launch_spec().unwrap();
+        let port_str = info.port.to_string();
+
+        let port_arg_idx = spec.args.iter().position(|a| a == "--port").unwrap();
+        assert_eq!(spec.args[port_arg_idx + 1], port_str);
+        assert!(spec
+            .env
+            .contains(&(DAEMON_PORT_ENV.to_string(), port_str.clone())));
+        assert!(spec
+            .env
+            .contains(&(SESSION_TOKEN_ENV.to_string(), info.token.clone())));
+        assert_eq!(manager.info().port, info.port);
     }
 }
