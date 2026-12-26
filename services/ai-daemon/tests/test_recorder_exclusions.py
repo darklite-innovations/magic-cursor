@@ -216,3 +216,44 @@ def test_recorder_rejects_invalid_max_bytes_and_oversized_frames(tmp_path: Path)
     )
     assert len(rec.recent(10)) == 1
     assert rec.recent(0) == []
+
+
+def test_non_serializable_payload_does_not_evict_or_orphan_bin_files(tmp_path: Path):
+    buf_dir = tmp_path / "buf"
+    rec = RollingBufferRecorder(buf_dir, max_bytes=100, rules=ExclusionRules([], []))
+    assert (
+        rec.record(
+            BufferFrame(
+                1,
+                "App",
+                "Win",
+                "d0",
+                NormalizedPoint(x=0.1, y=0.1, monitor_id="d0"),
+                b"a" * 80,
+                "click",
+                {"ok": True},
+            )
+        )
+        is True
+    )
+
+    with pytest.raises(TypeError):
+        rec.record(
+            BufferFrame(
+                2,
+                "App",
+                "Win",
+                "d0",
+                NormalizedPoint(x=0.2, y=0.2, monitor_id="d0"),
+                b"b" * 80,
+                "click",
+                {"bad": object()},
+            )
+        )
+
+    items = rec.recent(10)
+    assert len(items) == 1
+    assert items[0].timestamp_ms == 1
+    frames_dir = buf_dir / "frames"
+    assert len(list(frames_dir.glob("*.bin"))) == 1
+    assert len(list(frames_dir.glob("*.json"))) == 1

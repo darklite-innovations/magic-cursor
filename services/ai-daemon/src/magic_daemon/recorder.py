@@ -155,9 +155,6 @@ class RollingBufferRecorder:
             return False
 
         with self._lock:
-            self._evict_until_fits(size_bytes)
-            self.frames_dir.mkdir(parents=True, exist_ok=True)
-
             seq = self._next_seq
             stem = f"{seq:012d}_{frame.timestamp_ms}"
             img_path = self.frames_dir / f"{stem}.bin"
@@ -175,11 +172,15 @@ class RollingBufferRecorder:
                 "image_file": img_path.name,
                 "image_bytes_len": len(frame.image_bytes),
             }
+            metadata_text = json.dumps(metadata)
+
+            self._evict_until_fits(size_bytes)
+            self.frames_dir.mkdir(parents=True, exist_ok=True)
 
             try:
                 img_path.write_bytes(frame.image_bytes)
-                meta_path.write_text(json.dumps(metadata), encoding="utf-8")
-            except OSError:
+                meta_path.write_text(metadata_text, encoding="utf-8")
+            except Exception:
                 img_path.unlink(missing_ok=True)
                 meta_path.unlink(missing_ok=True)
                 raise
