@@ -5,14 +5,21 @@ import App from "../App";
 import type { ProposedAction, ServerMessage } from "../types";
 
 const invokeMock = vi.fn();
+const listenMock = vi.fn();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => listenMock(...args),
+}));
+
 describe("OverlayHud", () => {
   beforeEach(() => {
     invokeMock.mockReset();
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => {});
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "get_daemon_info") {
         return {
@@ -578,5 +585,279 @@ describe("OverlayHud", () => {
     });
     expect(invokeMock).not.toHaveBeenCalledWith("abort_execution");
     expect(invokeMock).toHaveBeenCalledWith("set_click_through", { ignore: true });
+  });
+
+  it("drops stale summon when Escape is pressed while capture_monitor is in flight", async () => {
+    const user = userEvent.setup();
+    const sent: string[] = [];
+    let latestWs: { onmessage: ((ev: { data: string }) => void) | null } | null = null;
+    let resolveCapture: ((val: unknown) => void) | null = null;
+
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        latestWs = this;
+      }
+      send(data: string) {
+        sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_daemon_info") {
+        return {
+          host: "127.0.0.1",
+          port: 49152,
+          token: "tok",
+          http_url: "http://127.0.0.1:49152",
+          ws_url: "ws://127.0.0.1:49152/ws",
+          running: true,
+        };
+      }
+      if (cmd === "get_active_window") {
+        return {
+          app_name: "Code",
+          window_title: "app.tsx",
+          process_id: 1,
+          monitor_id: "primary",
+        };
+      }
+      if (cmd === "capture_monitor") {
+        return new Promise((resolve) => {
+          resolveCapture = resolve;
+        });
+      }
+      return true;
+    });
+
+    render(<App initialState="command" />);
+    await waitFor(() => expect(latestWs).not.toBeNull());
+
+    const input = screen.getByPlaceholderText(/Ask about screen/i);
+    await user.type(input, "Click save");
+    await user.click(screen.getByRole("button", { name: /^Run$/i }));
+
+    await waitFor(() => expect(resolveCapture).not.toBeNull());
+    await user.keyboard("{Escape}");
+
+    await act(async () => {
+      resolveCapture?.({
+        monitor: { id: "primary", x: 0, y: 0, width: 1920, height: 1080, scale_factor: 1 },
+        width: 1920,
+        height: 1080,
+        format: "png",
+        data_b64: "cG5n",
+      });
+      await Promise.resolve();
+    });
+
+    const parsed = sent.map((raw) => JSON.parse(raw) as { type: string });
+    expect(parsed.some((m) => m.type === "summon")).toBe(false);
+    expect(parsed.some((m) => m.type === "abort")).toBe(true);
+    expect(screen.getByTestId("overlay-root")).toHaveAttribute("data-mode", "idle");
+  });
+
+  it("invokes inject_action for executable actions and skips DONE/ANSWER", async () => {
+    let latestWs: { onmessage: ((ev: { data: string }) => void) | null } | null = null;
+
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        latestWs = this;
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_daemon_info") {
+        return {
+          host: "127.0.0.1",
+          port: 49152,
+          token: "tok",
+          http_url: "http://127.0.0.1:49152",
+          ws_url: "ws://127.0.0.1:49152/ws",
+          running: true,
+        };
+      }
+      return true;
+    });
+
+    render(<App initialState="command" />);
+    await waitFor(() => expect(latestWs).not.toBeNull());
+
+    const actionMsg: ServerMessage = {
+      type: "action",
+      request_id: "r1",
+      actions: [
+        {
+          action_type: "CLICK",
+          target: { x: 0.4, y: 0.6, monitor_id: "primary" },
+          confidence: 0.95,
+          risk_level: "safe",
+          reason: "Focus search input",
+        },
+        {
+          action_type: "TYPE",
+          text: "hello",
+          confidence: 0.9,
+          risk_level: "safe",
+          reason: "Type query",
+        },
+        {
+          action_type: "ANSWER",
+          text: "skip me",
+          confidence: 1.0,
+          risk_level: "safe",
+          reason: "skip",
+        },
+        {
+          action_type: "DONE",
+          confidence: 1.0,
+          risk_level: "safe",
+          reason: "complete",
+        },
+      ],
+      requires_confirmation: false,
+      payload: {},
+    };
+
+    act(() => {
+      latestWs?.onmessage?.({ data: JSON.stringify(actionMsg) });
+    });
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("inject_action", {
+        action: {
+          action_type: "CLICK",
+          target: { x: 0.4, y: 0.6, monitor_id: "primary" },
+        },
+      });
+      expect(invokeMock).toHaveBeenCalledWith("inject_action", {
+        action: {
+          action_type: "TYPE",
+          text: "hello",
+        },
+      });
+    });
+
+    const injectCalls = invokeMock.mock.calls.filter((c) => c[0] === "inject_action");
+    expect(injectCalls).toHaveLength(2);
+    expect(screen.getByTestId("overlay-root")).toHaveAttribute("data-mode", "acting");
+  });
+
+  it("opens command pill and updates cursor on magic-pointer://summon event", async () => {
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    listenMock.mockImplementation(async (eventName: string, cb: (event: { payload: unknown }) => void) => {
+      if (eventName === "magic-pointer://summon") {
+        handler = cb;
+      }
+      return () => {};
+    });
+
+    render(<App initialState="idle" />);
+    await waitFor(() => expect(handler).not.toBeNull());
+
+    act(() => {
+      handler?.({
+        payload: { cursor_x: 0.3, cursor_y: 0.7, monitor_id: "DP-2", source: "wiggle" },
+      });
+    });
+
+    expect(screen.getByTestId("overlay-root")).toHaveAttribute("data-mode", "command");
+    expect(screen.getByTestId("overlay-root")).toHaveAttribute("data-click-through", "false");
+    expect(invokeMock).toHaveBeenCalledWith("set_click_through", { ignore: false });
+  });
+
+  it("syncs BYOK keys to POST /secrets and triggers POST /train with status update", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/secrets")) {
+        return { ok: true, status: 200, json: async () => ({ provider: "gemini", configured: true }) };
+      }
+      if (url.endsWith("/train")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: "idle",
+            epochs_completed: 10,
+            last_loss: 0.1234,
+            last_sample_count: 42,
+            last_checkpoint: "/tmp/ckpt.pt",
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_daemon_info") {
+        return {
+          host: "127.0.0.1",
+          port: 49152,
+          token: "bearer-tok-123",
+          http_url: "http://127.0.0.1:49152",
+          ws_url: "ws://127.0.0.1:49152/ws",
+          running: true,
+        };
+      }
+      return true;
+    });
+
+    render(<App initialState="command" initialSettingsOpen={true} />);
+
+    await user.type(screen.getByLabelText(/Gemini API Key/i), "AIza-test-key");
+    await user.click(screen.getByRole("button", { name: /Save Settings/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:49152/secrets",
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({
+            Authorization: "Bearer bearer-tok-123",
+            "Content-Type": "application/json",
+          }),
+          body: JSON.stringify({ provider: "gemini", api_key: "AIza-test-key" }),
+        })
+      );
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: /Open settings/i }));
+    await user.click(screen.getByRole("tab", { name: /Local Training/i }));
+    await user.click(screen.getByRole("button", { name: /Start Local Training/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:49152/train",
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({
+            Authorization: "Bearer bearer-tok-123",
+          }),
+        })
+      );
+      expect(screen.getByTestId("training-status")).toHaveTextContent("ready");
+    });
+    expect(screen.getByText("0.1234")).toBeInTheDocument();
+    expect(screen.getByText("42")).toBeInTheDocument();
   });
 });

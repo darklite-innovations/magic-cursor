@@ -28,6 +28,11 @@ from magic_daemon.agents.providers import (
     OpenAIAdapter,
 )
 from magic_daemon.agents.router import HybridRouter
+from magic_daemon.browser_agent import (
+    BrowserAction,
+    BrowserActionType,
+    BrowserAutomationEngine,
+)
 from magic_daemon.exclusions import ExclusionRules, is_excluded
 from magic_daemon.models.dataset import TrajectoryDataset
 from magic_daemon.models.magic_policy import (
@@ -50,6 +55,7 @@ BUFFER_MAX_BYTES_ENV = "MAGIC_POINTER_BUFFER_MAX_BYTES"
 DEFAULT_BUFFER_MAX_BYTES = 16 * 1024 * 1024
 DEVICE_ENV = "MAGIC_POINTER_DEVICE"
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+_SECRET_PROVIDERS: tuple[str, ...] = ("gemini", "openai", "claude", "custom", "ollama")
 _IMAGE_DATA_URI_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,", re.IGNORECASE)
 
 
@@ -156,6 +162,24 @@ class TrainRequest(BaseModel):
     max_public_samples: int = Field(default=256, ge=1, le=50000)
 
 
+class SecretUpdateRequest(BaseModel):
+    """HTTP payload to save a BYOK API key into the local secret vault."""
+
+    provider: str
+    api_key: str
+
+
+class BrowserActionRequest(BaseModel):
+    """HTTP payload to validate and optionally execute a browser automation action."""
+
+    action_type: BrowserActionType
+    url: str | None = None
+    selector: str | None = None
+    value: str | None = None
+    reason: str = ""
+    approved: bool = False
+
+
 def _record_teacher_frame(
     recorder: RollingBufferRecorder | None,
     *,
@@ -195,6 +219,8 @@ def create_app(
     router: HybridRouter,
     rules: ExclusionRules,
     recorder: RollingBufferRecorder | None = None,
+    vault: SecretVault | None = None,
+    browser_engine: BrowserAutomationEngine | None = None,
 ) -> FastAPI:
     """Build the authenticated localhost FastAPI/WebSocket daemon application."""
     if not session_token or not session_token.strip():
@@ -205,6 +231,10 @@ def create_app(
     app.state.router = router
     app.state.rules = rules
     app.state.recorder = recorder
+    app.state.vault = vault if vault is not None else SecretVault()
+    app.state.browser_engine = (
+        browser_engine if browser_engine is not None else BrowserAutomationEngine()
+    )
     app.state.abort_event = asyncio.Event()
     app.state.training_state = {
         "status": "idle",
@@ -225,6 +255,70 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, object]:
         return {"status": "ok", "aborted": app.state.abort_event.is_set()}
+
+    @app.get("/secrets/status", dependencies=[Depends(verify_bearer)])
+    async def secrets_status() -> dict[str, dict[str, bool]]:
+        return {
+            provider: {"configured": bool((app.state.vault.get_key(provider) or "").strip())}
+            for provider in _SECRET_PROVIDERS
+        }
+
+    @app.post("/secrets", dependencies=[Depends(verify_bearer)])
+    async def save_secret(req: SecretUpdateRequest) -> dict[str, object]:
+        provider = (req.provider or "").strip().lower()
+        if not provider or provider not in _SECRET_PROVIDERS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown or unsupported provider '{req.provider}'",
+            )
+        if not req.api_key or not req.api_key.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="api_key must not be empty",
+            )
+        try:
+            app.state.vault.set_key(provider, req.api_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return {"provider": provider, "configured": True}
+
+    @app.post("/browser/action", dependencies=[Depends(verify_bearer)])
+    async def browser_action(req: BrowserActionRequest) -> dict[str, object]:
+        action = BrowserAction(
+            action_type=req.action_type,
+            url=req.url,
+            selector=req.selector,
+            value=req.value,
+            reason=req.reason,
+        )
+        try:
+            prepared = app.state.browser_engine.prepare_action(action)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        if prepared.risk_level == "risky" and not req.approved:
+            return {
+                "status": "confirmation_required",
+                "action_type": prepared.action_type.value,
+                "risk_level": prepared.risk_level,
+                "reason": prepared.reason or "Sensitive browser operation requires approval",
+            }
+
+        try:
+            return await app.state.browser_engine.execute_action(
+                prepared,
+                approved=req.approved,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
 
     @app.get("/datasets", dependencies=[Depends(verify_bearer)])
     async def datasets(commercial_only: bool = False) -> dict[str, object]:
@@ -675,6 +769,8 @@ def create_app_from_env() -> FastAPI:
         router=router,
         rules=rules,
         recorder=recorder,
+        vault=vault,
+        browser_engine=BrowserAutomationEngine(),
     )
 
 

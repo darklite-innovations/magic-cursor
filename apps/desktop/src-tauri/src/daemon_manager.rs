@@ -13,6 +13,7 @@ pub const SESSION_TOKEN_ENV: &str = "MAGIC_POINTER_SESSION_TOKEN";
 pub const DAEMON_HOST_ENV: &str = "MAGIC_POINTER_HOST";
 pub const DAEMON_PORT_ENV: &str = "MAGIC_POINTER_PORT";
 pub const DEFAULT_UVICORN_TARGET: &str = "magic_daemon.server:create_app_from_env";
+pub const BOOTSTRAP_SCRIPT_REL: &str = "scripts/bootstrap.py";
 const TOKEN_BYTES: usize = 32;
 
 /// Connection and lifecycle metadata exposed to the overlay frontend.
@@ -101,6 +102,41 @@ pub fn generate_session_token() -> Result<String, DaemonError> {
 pub fn find_free_loopback_port() -> Result<u16, DaemonError> {
     let listener = TcpListener::bind((DEFAULT_LOOPBACK_HOST, 0))?;
     Ok(listener.local_addr()?.port())
+}
+
+/// Returns `true` when the managed `.venv` Python binary exists under `working_dir`.
+pub fn venv_python_exists(working_dir: &Path) -> bool {
+    #[cfg(windows)]
+    let candidate = working_dir.join(".venv").join("Scripts").join("python.exe");
+    #[cfg(not(windows))]
+    let candidate = working_dir.join(".venv").join("bin").join("python");
+    candidate.is_file()
+}
+
+/// Builds the subprocess spec to run `scripts/bootstrap.py` when `custom_python`
+/// is unset and the virtual environment is missing or broken.
+///
+/// Returns `None` when `config.custom_python` is configured, bypassing bootstrap.
+pub fn build_bootstrap_command(config: &DaemonLaunchConfig) -> Option<DaemonLaunchSpec> {
+    if config.custom_python.is_some() {
+        return None;
+    }
+
+    let venv_dir = config.working_dir.join(".venv");
+    Some(DaemonLaunchSpec {
+        program: PathBuf::from("uv"),
+        args: vec![
+            "run".to_string(),
+            "--no-project".to_string(),
+            "python".to_string(),
+            BOOTSTRAP_SCRIPT_REL.to_string(),
+            "--venv-dir".to_string(),
+            venv_dir.to_string_lossy().to_string(),
+            "--json".to_string(),
+        ],
+        env: Vec::new(),
+        current_dir: config.working_dir.clone(),
+    })
 }
 
 /// Builds the subprocess launch spec for either a user-supplied Python binary
@@ -268,6 +304,30 @@ impl DaemonManager {
             *child_guard = None;
         }
 
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !venv_python_exists(&config.working_dir)
+            && config.working_dir.join(BOOTSTRAP_SCRIPT_REL).is_file()
+        {
+            if let Some(bootstrap) = build_bootstrap_command(&config) {
+                let status = Command::new(&bootstrap.program)
+                    .args(&bootstrap.args)
+                    .current_dir(&bootstrap.current_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .status()?;
+                if !status.success() {
+                    return Err(DaemonError::Io(std::io::Error::other(format!(
+                        "daemon bootstrap exited with status {status}"
+                    ))));
+                }
+            }
+        }
+
         let spec = self.launch_spec()?;
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
@@ -404,5 +464,35 @@ mod tests {
             .env
             .contains(&(SESSION_TOKEN_ENV.to_string(), info.token.clone())));
         assert_eq!(manager.info().port, info.port);
+    }
+
+    #[test]
+    fn test_build_bootstrap_command_and_custom_python_bypass() {
+        let default_cfg = DaemonLaunchConfig {
+            working_dir: PathBuf::from("/tmp/magic-daemon"),
+            custom_python: None,
+            port: None,
+        };
+        let bootstrap = build_bootstrap_command(&default_cfg)
+            .expect("bootstrap command must be constructed when custom_python is unset");
+        assert_eq!(bootstrap.program, PathBuf::from("uv"));
+        assert_eq!(bootstrap.current_dir, PathBuf::from("/tmp/magic-daemon"));
+        assert!(bootstrap.args.contains(&"scripts/bootstrap.py".to_string()));
+        assert!(bootstrap.args.contains(&"--venv-dir".to_string()));
+        assert!(bootstrap
+            .args
+            .contains(&"/tmp/magic-daemon/.venv".to_string()));
+        assert!(bootstrap.args.contains(&"--json".to_string()));
+        assert!(bootstrap.env.is_empty());
+
+        let custom_cfg = DaemonLaunchConfig {
+            working_dir: PathBuf::from("/tmp/magic-daemon"),
+            custom_python: Some(PathBuf::from("/opt/custom/bin/python3")),
+            port: None,
+        };
+        assert!(
+            build_bootstrap_command(&custom_cfg).is_none(),
+            "custom_python must bypass bootstrap command"
+        );
     }
 }
