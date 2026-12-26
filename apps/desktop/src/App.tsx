@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
 import { ActionReticle } from "./components/ActionReticle";
 import { CommandPill } from "./components/CommandPill";
@@ -8,16 +9,21 @@ import { QaPopover } from "./components/QaPopover";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   DEFAULT_SETTINGS,
+  SUMMON_EVENT_NAME,
+  clampNormalized,
   type ActiveWindowInfo,
   type ClientMessage,
   type DaemonInfo,
+  type DaemonTrainingStatusResponse,
   type HudMode,
+  type InputActionPayload,
   type MonitorCaptureResult,
   type NormalizedPoint,
   type ProposedAction,
   type ProviderId,
   type ServerMessage,
   type SettingsState,
+  type SummonEventPayload,
 } from "./types";
 
 export interface AppProps {
@@ -133,6 +139,61 @@ async function safeAbortExecution(): Promise<void> {
   }
 }
 
+function toInputAction(
+  action: ProposedAction,
+  fallbackCursor: NormalizedPoint
+): InputActionPayload | null {
+  switch (action.action_type) {
+    case "MOVE":
+      return action.target ? { action_type: "MOVE", target: action.target } : null;
+    case "CLICK":
+      return action.target ? { action_type: "CLICK", target: action.target } : null;
+    case "DOUBLE_CLICK":
+      return action.target ? { action_type: "DOUBLE_CLICK", target: action.target } : null;
+    case "RIGHT_CLICK":
+      return action.target ? { action_type: "RIGHT_CLICK", target: action.target } : null;
+    case "DRAG":
+      return action.target
+        ? { action_type: "DRAG", from: fallbackCursor, to: action.target }
+        : null;
+    case "SCROLL": {
+      const parsed = action.text ? Number.parseInt(action.text, 10) : Number.NaN;
+      const deltaY = Number.isFinite(parsed)
+        ? parsed
+        : /\bup\b/i.test(action.reason)
+          ? -3
+          : 3;
+      return {
+        action_type: "SCROLL",
+        target: action.target ?? null,
+        delta_x: 0,
+        delta_y: deltaY,
+      };
+    }
+    case "TYPE":
+      return typeof action.text === "string"
+        ? { action_type: "TYPE", text: action.text }
+        : null;
+    case "HOTKEY":
+      return Array.isArray(action.keys) && action.keys.length > 0
+        ? { action_type: "HOTKEY", keys: action.keys }
+        : null;
+    case "ANSWER":
+    case "DONE":
+      return null;
+  }
+}
+
+function mapTrainingStatus(
+  raw: string | undefined,
+  epochsCompleted: number
+): SettingsState["training"]["status"] {
+  if (raw === "training") return "training";
+  if (raw === "error") return "error";
+  if (raw === "ready" || epochsCompleted > 0) return "ready";
+  return "idle";
+}
+
 export default function App({
   initialState = "idle",
   initialAction = null,
@@ -152,7 +213,7 @@ export default function App({
   const [actions, setActions] = useState<ProposedAction[]>(() =>
     buildInitialActions(initialAction, initialActions)
   );
-  const [cursor] = useState<NormalizedPoint>(initialCursor);
+  const [cursor, setCursor] = useState<NormalizedPoint>(initialCursor);
   const [settings, setSettings] = useState<SettingsState>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [busy, setBusy] = useState(false);
@@ -160,7 +221,11 @@ export default function App({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const daemonInfoRef = useRef<DaemonInfo | null>(null);
   const requestIdRef = useRef<string | null>(null);
+  const summonInFlightRef = useRef(false);
+  const cursorRef = useRef(cursor);
+  cursorRef.current = cursor;
   const trainingRef = useRef(settings.training);
   trainingRef.current = settings.training;
 
@@ -196,20 +261,40 @@ export default function App({
         setStatusMessage(null);
         void safeSetClickThrough(false);
         break;
-      case "action":
+      case "action": {
         setBusy(false);
         setErrorMessage(null);
         requestIdRef.current = msg.request_id ?? null;
         setActions(msg.actions);
-        if (msg.actions.length === 0 || msg.actions.every((a) => a.action_type === "DONE")) {
+        const executable = msg.actions.filter(
+          (a) => a.action_type !== "ANSWER" && a.action_type !== "DONE"
+        );
+        if (executable.length === 0) {
           setMode("idle");
           setStatusMessage(null);
           void safeSetClickThrough(true);
         } else {
           setMode("acting");
-          setStatusMessage(msg.actions[0]?.reason ?? "Executing action...");
+          setStatusMessage(executable[0]?.reason ?? "Executing action...");
+          const snapshotCursor = cursorRef.current;
+          void (async () => {
+            for (const act of executable) {
+              const input = toInputAction(act, snapshotCursor);
+              if (!input) {
+                continue;
+              }
+              try {
+                await invoke("inject_action", { action: input });
+              } catch (err) {
+                const detail = err instanceof Error ? err.message : String(err);
+                setErrorMessage(`Action injection failed: ${detail}`);
+                break;
+              }
+            }
+          })();
         }
         break;
+      }
       case "aborted":
         setBusy(false);
         setErrorMessage(null);
@@ -254,9 +339,11 @@ export default function App({
           return;
         }
         if (!info || !info.running || !info.ws_url || !info.token) {
+          daemonInfoRef.current = null;
           scheduleReconnect();
           return;
         }
+        daemonInfoRef.current = info;
         const url = `${info.ws_url}?token=${encodeURIComponent(info.token)}`;
         const ws = new WebSocket(url);
         wsRef.current = ws;
@@ -315,6 +402,67 @@ export default function App({
     }
   }, [initialSettingsOpen, initialState]);
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    const setupListener = async () => {
+      try {
+        if (typeof listen !== "function") {
+          return;
+        }
+        const stop = await listen<SummonEventPayload>(SUMMON_EVENT_NAME, (event) => {
+          const payload = event?.payload;
+          if (
+            payload &&
+            typeof payload.cursor_x === "number" &&
+            typeof payload.cursor_y === "number"
+          ) {
+            setCursor({
+              x: clampNormalized(payload.cursor_x),
+              y: clampNormalized(payload.cursor_y),
+              monitor_id: payload.monitor_id || "primary",
+            });
+          }
+          setSettingsOpen(false);
+          setErrorMessage(null);
+          setMode("command");
+          void safeSetClickThrough(false);
+        });
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      } catch {
+        // Gracefully ignored when running outside a Tauri webview.
+      }
+    };
+
+    void setupListener();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const resolveDaemonInfo = useCallback(async (): Promise<DaemonInfo | null> => {
+    const cached = daemonInfoRef.current;
+    if (cached && cached.running && cached.http_url && cached.token) {
+      return cached;
+    }
+    try {
+      const info = await invoke<DaemonInfo>("get_daemon_info");
+      if (info && info.running && info.http_url && info.token) {
+        daemonInfoRef.current = info;
+        return info;
+      }
+    } catch {
+      // Standalone / test environments may run without an active Tauri daemon.
+    }
+    return null;
+  }, []);
+
   const handleOpenSettings = useCallback(() => {
     setSettingsOpen(true);
     void safeSetClickThrough(false);
@@ -328,6 +476,10 @@ export default function App({
   }, [mode]);
 
   const handleAbort = useCallback(async () => {
+    const activeRequestId = requestIdRef.current;
+    requestIdRef.current = null;
+    summonInFlightRef.current = false;
+
     setBusy(false);
     setErrorMessage(null);
     setStatusMessage(null);
@@ -335,7 +487,7 @@ export default function App({
     setActions([]);
     setMode("idle");
 
-    sendWsMessage({ type: "abort", request_id: requestIdRef.current });
+    sendWsMessage({ type: "abort", request_id: activeRequestId });
     await safeAbortExecution();
     await safeSetClickThrough(true);
     await onAbort?.();
@@ -362,6 +514,9 @@ export default function App({
       text: string,
       options: { mode?: "auto" | "action" | "qa"; callback?: (p: string, prov: ProviderId) => void | Promise<void> }
     ) => {
+      if (summonInFlightRef.current) {
+        return;
+      }
       setErrorMessage(null);
       const reqId = makeRequestId();
       requestIdRef.current = reqId;
@@ -375,7 +530,22 @@ export default function App({
         return;
       }
 
-      const ctx = await collectSummonContext(cursor.monitor_id);
+      summonInFlightRef.current = true;
+      setBusy(true);
+      let ctx: SummonContextResult;
+      try {
+        ctx = await collectSummonContext(cursor.monitor_id);
+      } finally {
+        if (requestIdRef.current === reqId) {
+          summonInFlightRef.current = false;
+        }
+      }
+
+      // Drop stale result if Escape/abort or a newer summon occurred during capture.
+      if (requestIdRef.current !== reqId) {
+        return;
+      }
+
       if (!ctx.ok) {
         setBusy(false);
         setErrorMessage(ctx.error);
@@ -422,6 +592,33 @@ export default function App({
     [dispatchSummon, onFollowUp]
   );
 
+  const applyDaemonTrainingStatus = useCallback((payload: DaemonTrainingStatusResponse) => {
+    setSettings((prev) => {
+      const epochsCompleted =
+        typeof payload.epochs_completed === "number"
+          ? payload.epochs_completed
+          : prev.training.epoch;
+      const nextTraining: SettingsState["training"] = {
+        ...prev.training,
+        status: mapTrainingStatus(payload.status, epochsCompleted),
+        epoch: epochsCompleted,
+        loss: payload.last_loss !== undefined ? payload.last_loss : prev.training.loss,
+        samples:
+          typeof payload.last_sample_count === "number"
+            ? payload.last_sample_count
+            : typeof payload.buffered_frames === "number"
+              ? payload.buffered_frames
+              : prev.training.samples,
+        lastCheckpoint:
+          payload.last_checkpoint !== undefined
+            ? payload.last_checkpoint
+            : prev.training.lastCheckpoint,
+      };
+      trainingRef.current = nextTraining;
+      return { ...prev, training: nextTraining };
+    });
+  }, []);
+
   const handleSaveSettings = useCallback(
     (next: SettingsState) => {
       const merged: SettingsState = {
@@ -430,8 +627,43 @@ export default function App({
       };
       setSettings(merged);
       onSaveSettings?.(merged);
+
+      const secretEntries: Array<[string, string]> = [
+        ["gemini", next.byok.gemini],
+        ["openai", next.byok.openai],
+        ["claude", next.byok.claude],
+        ["custom", next.byok.customApiKey],
+      ].filter(([, val]) => val.trim().length > 0) as Array<[string, string]>;
+
+      if (secretEntries.length === 0 || typeof fetch !== "function") {
+        return;
+      }
+
+      void (async () => {
+        const info = await resolveDaemonInfo();
+        if (!info) {
+          return;
+        }
+        for (const [provider, apiKey] of secretEntries) {
+          try {
+            const res = await fetch(`${info.http_url}/secrets`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${info.token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ provider, api_key: apiKey.trim() }),
+            });
+            if (!res.ok) {
+              setErrorMessage(`Failed to save ${provider} API key (HTTP ${res.status})`);
+            }
+          } catch {
+            setErrorMessage(`Failed to sync ${provider} API key with local daemon`);
+          }
+        }
+      })();
     },
-    [onSaveSettings]
+    [onSaveSettings, resolveDaemonInfo]
   );
 
   const handleStartTraining = useCallback(async () => {
@@ -447,7 +679,54 @@ export default function App({
       };
     });
     await onStartTraining?.();
-  }, [onStartTraining]);
+
+    if (typeof fetch !== "function") {
+      return;
+    }
+    const info = await resolveDaemonInfo();
+    if (!info) {
+      return;
+    }
+
+    try {
+      const trainRes = await fetch(`${info.http_url}/train`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${info.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ epochs: trainingRef.current.totalEpochs || 1 }),
+      });
+      if (trainRes.ok) {
+        const payload = (await trainRes.json()) as DaemonTrainingStatusResponse;
+        applyDaemonTrainingStatus(payload);
+        return;
+      }
+      if (trainRes.status === 409) {
+        const statusRes = await fetch(`${info.http_url}/training/status`, {
+          headers: { Authorization: `Bearer ${info.token}` },
+        });
+        if (statusRes.ok) {
+          const payload = (await statusRes.json()) as DaemonTrainingStatusResponse;
+          applyDaemonTrainingStatus(payload);
+        }
+        return;
+      }
+      setSettings((prev) => {
+        const nextTraining = { ...prev.training, status: "error" as const };
+        trainingRef.current = nextTraining;
+        return { ...prev, training: nextTraining };
+      });
+      setErrorMessage(`Local training request failed (HTTP ${trainRes.status})`);
+    } catch {
+      setSettings((prev) => {
+        const nextTraining = { ...prev.training, status: "error" as const };
+        trainingRef.current = nextTraining;
+        return { ...prev, training: nextTraining };
+      });
+      setErrorMessage("Failed to reach local daemon training endpoint");
+    }
+  }, [applyDaemonTrainingStatus, onStartTraining, resolveDaemonInfo]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

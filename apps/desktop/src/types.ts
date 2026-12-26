@@ -126,6 +126,44 @@ export interface MonitorCaptureResult {
   data_b64: string;
 }
 
+export const SUMMON_EVENT_NAME = "magic-pointer://summon";
+
+export interface SummonEventPayload {
+  cursor_x: number;
+  cursor_y: number;
+  monitor_id: string;
+  source: string;
+}
+
+export type InputActionPayload =
+  | { action_type: "MOVE"; target: NormalizedPoint }
+  | { action_type: "CLICK"; target: NormalizedPoint }
+  | { action_type: "DOUBLE_CLICK"; target: NormalizedPoint }
+  | { action_type: "RIGHT_CLICK"; target: NormalizedPoint }
+  | { action_type: "DRAG"; from: NormalizedPoint; to: NormalizedPoint }
+  | {
+      action_type: "SCROLL";
+      target: NormalizedPoint | null;
+      delta_x: number;
+      delta_y: number;
+    }
+  | { action_type: "TYPE"; text: string }
+  | { action_type: "HOTKEY"; keys: string[] };
+
+export interface DaemonTrainingStatusResponse {
+  status: string;
+  epochs_completed?: number;
+  last_loss?: number | null;
+  last_sample_count?: number;
+  last_checkpoint?: string | null;
+  last_error?: string | null;
+  buffered_frames?: number;
+}
+
+export interface SecretStatusResponse {
+  [provider: string]: { configured: boolean };
+}
+
 export type HudMode = "idle" | "command" | "answer" | "acting" | "confirm";
 
 export interface ByokKeys {

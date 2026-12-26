@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 pub use daemon_manager::{DaemonInfo, DaemonLaunchConfig, DaemonManager};
 pub use os_bridge::{
-    normalized_to_physical, ActiveWindowInfo, MonitorBounds, OsBridge, WaylandCapability,
+    normalized_to_physical, physical_to_normalized, ActiveWindowInfo, InputAction, MonitorBounds,
+    OsBridge, WaylandCapability,
 };
 pub use panic::PanicController;
 pub use wiggle::{WiggleConfig, WiggleDetector};
@@ -19,6 +20,16 @@ pub const DEFAULT_OVERLAY_WIDTH: u32 = 520;
 pub const DEFAULT_OVERLAY_HEIGHT: u32 = 420;
 pub const CURSOR_OFFSET_X: i32 = 24;
 pub const CURSOR_OFFSET_Y: i32 = 24;
+pub const SUMMON_EVENT_NAME: &str = "magic-pointer://summon";
+
+/// Event payload emitted to the overlay frontend when wiggle or global hotkey summons it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummonEventPayload {
+    pub cursor_x: f64,
+    pub cursor_y: f64,
+    pub monitor_id: String,
+    pub source: String,
+}
 
 /// Computed physical screen placement for the overlay window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +87,32 @@ pub fn encode_base64(input: &[u8]) -> String {
 /// Pure helper returning active window metadata via `OsBridge`.
 pub fn get_active_window_info(state: &AppState) -> Result<ActiveWindowInfo, String> {
     state.os_bridge.active_window().map_err(|e| e.to_string())
+}
+
+/// Pure helper delegating an `InputAction` to `OsBridge::inject_action`.
+pub fn execute_input_action(bridge: &dyn OsBridge, action: &InputAction) -> Result<(), String> {
+    bridge.inject_action(action).map_err(|e| e.to_string())
+}
+
+/// Builds a normalized `SummonEventPayload` from physical cursor coordinates.
+pub fn build_summon_event_payload(
+    cursor_px: (i32, i32),
+    monitors: &[MonitorBounds],
+    source: &str,
+) -> SummonEventPayload {
+    let fallback = default_fallback_monitor();
+    let monitor = monitors
+        .iter()
+        .find(|m| m.contains_physical(cursor_px.0, cursor_px.1))
+        .or_else(|| monitors.first())
+        .unwrap_or(&fallback);
+    let (nx, ny) = physical_to_normalized(cursor_px.0, cursor_px.1, monitor);
+    SummonEventPayload {
+        cursor_x: nx,
+        cursor_y: ny,
+        monitor_id: monitor.id.clone(),
+        source: source.to_string(),
+    }
 }
 
 /// Pure helper capturing a monitor screenshot and encoding it as base64.
@@ -190,6 +227,7 @@ pub fn resolve_summon_state(
     cursor_y: Option<f64>,
     monitor_id: Option<&str>,
 ) -> SummonOverlayResult {
+    state.panic_controller.reset();
     state.set_click_through_flag(false);
 
     let monitors = state.os_bridge.monitors().unwrap_or_default();
@@ -311,6 +349,60 @@ mod tauri_app {
         Ok(aborted)
     }
 
+    #[tauri::command]
+    fn inject_action(
+        state: tauri::State<'_, AppState>,
+        action: InputAction,
+    ) -> Result<(), String> {
+        if state.panic_controller.is_aborted() {
+            return Err("execution aborted".to_string());
+        }
+        execute_input_action(state.os_bridge.as_ref(), &action)
+    }
+
+    pub fn emit_summon_event(app: &tauri::AppHandle, payload: SummonEventPayload) {
+        use tauri::Emitter;
+        if let Some(state) = app.try_state::<AppState>() {
+            state.panic_controller.reset();
+            state.set_click_through_flag(false);
+        }
+        if let Some(window) = app.get_webview_window("overlay") {
+            let _ = window.set_ignore_cursor_events(false);
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        let _ = app.emit(SUMMON_EVENT_NAME, payload);
+    }
+
+    #[cfg(feature = "global-hook")]
+    fn start_wiggle_summon_hook(app: tauri::AppHandle) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let callback = move |event: rdev::Event| {
+                if let rdev::EventType::MouseMove { x, y } = event.event_type {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let triggered = state
+                            .wiggle_detector
+                            .lock()
+                            .map(|mut d| d.record_now(x, y))
+                            .unwrap_or(false);
+                        if triggered {
+                            let monitors = state.os_bridge.monitors().unwrap_or_default();
+                            let payload = build_summon_event_payload(
+                                (x.round() as i32, y.round() as i32),
+                                &monitors,
+                                "wiggle",
+                            );
+                            emit_summon_event(&app, payload);
+                        }
+                    }
+                }
+            };
+            if let Err(err) = rdev::listen(callback) {
+                eprintln!("magic-pointer: global wiggle hook exited with error: {err:?}");
+            }
+        })
+    }
+
     pub fn run() {
         let bridge = os_bridge::create_os_bridge();
         let wayland = bridge.check_permissions().ok().and_then(|p| p.wayland);
@@ -355,7 +447,10 @@ mod tauri_app {
                 });
 
                 #[cfg(feature = "global-hook")]
-                let _ = panic::start_esc_panic_hook(Arc::clone(&panic_controller));
+                {
+                    let _ = panic::start_esc_panic_hook(Arc::clone(&panic_controller));
+                    let _ = start_wiggle_summon_hook(app.handle().clone());
+                }
 
                 Ok(())
             })
@@ -366,6 +461,7 @@ mod tauri_app {
                 get_active_window,
                 capture_monitor,
                 abort_execution,
+                inject_action,
             ])
             .run(tauri::generate_context!())
             .expect("error while running Magic Pointer desktop shell");
@@ -527,5 +623,85 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"Magic!"), "TWFnaWMh");
+    }
+
+    #[test]
+    fn test_execute_input_action_and_summon_payload() {
+        struct RecordingBridge {
+            injected: Mutex<Vec<InputAction>>,
+            fail: bool,
+        }
+
+        impl OsBridge for RecordingBridge {
+            fn monitors(&self) -> Result<Vec<MonitorBounds>, OsBridgeError> {
+                Ok(Vec::new())
+            }
+
+            fn active_window(&self) -> Result<ActiveWindowInfo, OsBridgeError> {
+                Err(OsBridgeError::Unsupported("stub".to_string()))
+            }
+
+            fn capture_monitor(&self, _id: Option<&str>) -> Result<ScreenCapture, OsBridgeError> {
+                Err(OsBridgeError::Unsupported("stub".to_string()))
+            }
+
+            fn inject_action(&self, action: &InputAction) -> Result<(), OsBridgeError> {
+                if self.fail {
+                    return Err(OsBridgeError::InjectionFailed("blocked".to_string()));
+                }
+                self.injected.lock().unwrap().push(action.clone());
+                Ok(())
+            }
+
+            fn check_permissions(&self) -> Result<PermissionStatus, OsBridgeError> {
+                Err(OsBridgeError::Unsupported("stub".to_string()))
+            }
+        }
+
+        let bridge = RecordingBridge {
+            injected: Mutex::new(Vec::new()),
+            fail: false,
+        };
+        let click = InputAction::Click {
+            target: os_bridge::NormalizedPoint {
+                x: 0.25,
+                y: 0.75,
+                monitor_id: "DP-2".to_string(),
+            },
+        };
+        execute_input_action(&bridge, &click).expect("inject should succeed");
+        assert_eq!(*bridge.injected.lock().unwrap(), vec![click.clone()]);
+
+        let failing_bridge = RecordingBridge {
+            injected: Mutex::new(Vec::new()),
+            fail: true,
+        };
+        let err = execute_input_action(&failing_bridge, &click).unwrap_err();
+        assert!(err.contains("blocked"));
+
+        assert_eq!(SUMMON_EVENT_NAME, "magic-pointer://summon");
+        let monitors = vec![
+            MonitorBounds {
+                id: "primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            },
+            MonitorBounds {
+                id: "DP-2".to_string(),
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.5,
+            },
+        ];
+        let payload = build_summon_event_payload((3200, 720), &monitors, "wiggle");
+        assert_eq!(payload.monitor_id, "DP-2");
+        assert_eq!(payload.source, "wiggle");
+        assert!((payload.cursor_x - 0.5).abs() < 1e-3);
+        assert!((payload.cursor_y - 0.5).abs() < 1e-3);
     }
 }
