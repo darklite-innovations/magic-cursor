@@ -257,3 +257,32 @@ def test_non_serializable_payload_does_not_evict_or_orphan_bin_files(tmp_path: P
     frames_dir = buf_dir / "frames"
     assert len(list(frames_dir.glob("*.bin"))) == 1
     assert len(list(frames_dir.glob("*.json"))) == 1
+
+
+def test_load_existing_blocks_path_traversal_outside_frames_dir(tmp_path: Path):
+    buf_dir = tmp_path / "buf"
+    frames_dir = buf_dir / "frames"
+    frames_dir.mkdir(parents=True)
+
+    outside_secret = tmp_path / "outside.bin"
+    outside_secret.write_bytes(b"do-not-read-or-delete")
+
+    # Crafted metadata referencing parent directory traversal
+    malicious_meta = {
+        "seq": 0,
+        "timestamp_ms": 1,
+        "app_name": "1Password",
+        "window_title": "Vault",
+        "monitor_id": "d0",
+        "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+        "event_type": "click",
+        "event_payload": {},
+        "image_file": "../../outside.bin",
+        "image_bytes_len": 21,
+    }
+    (frames_dir / "000000000000_1.json").write_text(json.dumps(malicious_meta), encoding="utf-8")
+
+    rec = RollingBufferRecorder(buf_dir, max_bytes=4096, rules=ExclusionRules(["1Password"], []))
+    assert rec.recent(10) == []
+    assert outside_secret.exists()
+    assert outside_secret.read_bytes() == b"do-not-read-or-delete"

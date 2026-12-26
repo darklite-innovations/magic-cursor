@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +8,21 @@ use super::{
     normalized_to_physical, resolve_monitor, resolve_point, ActiveWindowInfo, InputAction,
     MonitorBounds, OsBridge, OsBridgeError, PermissionStatus, ScreenCapture,
 };
+
+static CAPTURE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Formats an ImageMagick `import -crop` geometry string with signed offsets.
+pub fn format_import_crop_geometry(monitor: &MonitorBounds) -> String {
+    format!(
+        "{}x{}{:+}{:+}",
+        monitor.width, monitor.height, monitor.x, monitor.y
+    )
+}
+
+fn unique_capture_temp_path(prefix: &str) -> PathBuf {
+    let seq = CAPTURE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{}-{seq}.png", std::process::id()))
+}
 
 /// Capability and restriction flags for Linux Wayland sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,10 +482,7 @@ impl OsBridge for LinuxOsBridge {
         {
             let monitors = self.monitors()?;
             let monitor = resolve_monitor(&monitors, monitor_id)?.clone();
-            let tmp_path = std::env::temp_dir().join(format!(
-                "magic-pointer-cap-{}.png",
-                std::process::id()
-            ));
+            let tmp_path = unique_capture_temp_path("magic-pointer-cap");
             let tmp_str = tmp_path.to_string_lossy().to_string();
 
             let cap = detect_wayland_status();
@@ -477,7 +490,7 @@ impl OsBridge for LinuxOsBridge {
                 let geom = format!("{},{} {}x{}", monitor.x, monitor.y, monitor.width, monitor.height);
                 Command::new("grim").args(["-g", &geom, &tmp_str]).status()
             } else {
-                let crop = format!("{}x{}+{}+{}", monitor.width, monitor.height, monitor.x, monitor.y);
+                let crop = format_import_crop_geometry(&monitor);
                 Command::new("import")
                     .args(["-window", "root", "-crop", &crop, &tmp_str])
                     .status()
@@ -705,5 +718,51 @@ _NET_WM_PID(CARDINAL) = 4242
         assert!(stale_rejected, "stale Unix socket should not be treated as usable");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_import_crop_geometry_handles_signed_offsets() {
+        let primary = MonitorBounds {
+            id: "eDP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        assert_eq!(format_import_crop_geometry(&primary), "1920x1080+0+0");
+
+        let right = MonitorBounds {
+            id: "DP-1".to_string(),
+            x: 1920,
+            y: 120,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.0,
+        };
+        assert_eq!(format_import_crop_geometry(&right), "2560x1440+1920+120");
+
+        let left_above = MonitorBounds {
+            id: "DP-2".to_string(),
+            x: -1920,
+            y: -240,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        assert_eq!(
+            format_import_crop_geometry(&left_above),
+            "1920x1080-1920-240"
+        );
+    }
+
+    #[test]
+    fn test_unique_capture_temp_path_increments_counter() {
+        let p1 = unique_capture_temp_path("magic-pointer-cap");
+        let p2 = unique_capture_temp_path("magic-pointer-cap");
+        assert_ne!(p1, p2);
+        let pid = std::process::id().to_string();
+        assert!(p1.to_string_lossy().contains(&pid));
+        assert!(p2.to_string_lossy().contains(&pid));
     }
 }

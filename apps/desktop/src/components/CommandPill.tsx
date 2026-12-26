@@ -66,6 +66,7 @@ export function CommandPill({
           <option value="claude">Claude</option>
           <option value="ollama">Ollama</option>
           <option value="custom">Custom</option>
+          <option value="openclaw">OpenClaw</option>
         </select>
         <button
           type="submit"
@@ -90,7 +91,9 @@ export function CommandPill({
             key={chip.label}
             type="button"
             className="mp-chip"
+            disabled={busy}
             onClick={() => {
+              if (busy) return;
               onPromptChange(chip.prompt);
               onSubmit(chip.prompt);
             }}

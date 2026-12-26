@@ -197,6 +197,39 @@ def test_secret_vault_keyring_encrypted_fallback_and_env(tmp_path: Path, monkeyp
         vault.set_key("gemini", "   ")
 
 
+def test_secret_vault_uses_separate_enc_and_mac_keys_and_0600_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from magic_daemon.agents.base import _current_user_id, _derive_local_keys
+
+    enc_key, mac_key = _derive_local_keys(b"0123456789abcdef")
+    assert len(enc_key) == 32
+    assert len(mac_key) == 32
+    assert enc_key != mac_key
+
+    # No os.getlogin() requirement on headless/non-TTY environments
+    monkeypatch.setattr("magic_daemon.agents.base.getpass.getuser", lambda: "headless-user")
+    assert _current_user_id()
+
+    fallback_file = tmp_path / "secrets.enc"
+    vault = SecretVault(service_name="magic-pointer-hardening", fallback_path=fallback_file)
+    monkeypatch.setattr("magic_daemon.agents.base.keyring.set_password", MagicMock(side_effect=KeyringError("locked")))
+    monkeypatch.setattr("magic_daemon.agents.base.keyring.get_password", MagicMock(side_effect=KeyringError("locked")))
+
+    vault.set_key("openai", "sk-hardened-key")
+    assert (fallback_file.stat().st_mode & 0o777) == 0o600
+    assert vault.get_key("openai") == "sk-hardened-key"
+
+
+@pytest.mark.asyncio
+async def test_openclaw_bridge_raises_runtime_error_on_nonzero_exit():
+    script = "import sys; print('Error: auth failed'); sys.stderr.write('boom detail'); sys.exit(2)"
+    bridge = OpenClawBridge(command=[sys.executable, "-c", script])
+    with pytest.raises(RuntimeError, match="exited with code 2.*boom detail"):
+        await bridge.run_task("do work", asyncio.Event())
+
+
 def test_parse_agent_response_variants():
     cursor = NormalizedPoint(x=0.5, y=0.5, monitor_id="mon-2")
 

@@ -110,13 +110,17 @@ class OpenClawBridge:
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:
+            raw_detail = (stderr_text or stdout_text).replace("\r", " ").replace("\n", " ").strip()
+            snippet = raw_detail[:300]
             logger.warning(
                 "OpenClaw exited with code %s: %s",
                 proc.returncode,
-                stderr_text or stdout_text,
+                snippet,
             )
-            if not stdout_text:
-                return []
+            message = f"OpenClaw exited with code {proc.returncode}"
+            if snippet:
+                message = f"{message}: {snippet}"
+            raise RuntimeError(message)
 
         fallback_cursor = cursor or NormalizedPoint(x=0.5, y=0.5, monitor_id="d0")
         return parse_agent_response(stdout_text, fallback_cursor)

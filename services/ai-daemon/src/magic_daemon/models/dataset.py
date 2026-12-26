@@ -176,6 +176,8 @@ class TrajectoryDataset(Dataset[tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]):
             prev_action = map_event_to_action_type(prev_frame.event_type)
             if prev_action is not None:
                 past_actions.append(prev_action)
+            if prev_frame.monitor_id != next_frame.monitor_id:
+                continue
 
             history_tensor = encode_action_history(
                 past_actions,

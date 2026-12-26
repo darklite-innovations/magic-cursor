@@ -94,7 +94,37 @@ export interface ExclusionRules {
   title_patterns: string[];
 }
 
-export type ProviderId = "gemini" | "openai" | "claude" | "custom" | "ollama";
+export type ProviderId =
+  | "gemini"
+  | "openai"
+  | "claude"
+  | "custom"
+  | "ollama"
+  | "openclaw";
+
+export interface ActiveWindowInfo {
+  app_name: string;
+  window_title: string;
+  process_id?: number | null;
+  monitor_id?: string | null;
+}
+
+export interface MonitorBounds {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale_factor: number;
+}
+
+export interface MonitorCaptureResult {
+  monitor: MonitorBounds;
+  width: number;
+  height: number;
+  format: string;
+  data_b64: string;
+}
 
 export type HudMode = "idle" | "command" | "answer" | "acting" | "confirm";
 

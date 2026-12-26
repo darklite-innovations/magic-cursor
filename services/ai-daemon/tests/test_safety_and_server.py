@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import base64
+import io
 import threading
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
+from PIL import Image
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from magic_daemon.exclusions import ExclusionRules
 from magic_daemon.protocol import ActionType, NormalizedPoint, ProposedAction, ServerMessage
+from magic_daemon.recorder import RollingBufferRecorder
 from magic_daemon.safety import classify_action_risk
 from magic_daemon.server import (
+    BUFFER_DIR_ENV,
     CHECKPOINT_DIR_ENV,
     DEFAULT_HOST,
     SESSION_TOKEN_ENV,
@@ -376,7 +381,9 @@ def test_create_app_from_env_requires_token_and_serves_health_and_auth(monkeypat
 
     monkeypatch.setenv(SESSION_TOKEN_ENV, "env-session-secret")
     monkeypatch.setenv(CHECKPOINT_DIR_ENV, str(tmp_path / "ckpts"))
+    monkeypatch.setenv(BUFFER_DIR_ENV, str(tmp_path / "buffer"))
     app = create_app_from_env()
+    assert isinstance(app.state.recorder, RollingBufferRecorder)
     client = TestClient(app)
 
     health = client.get("/health")
@@ -393,3 +400,199 @@ def test_create_app_from_env_requires_token_and_serves_health_and_auth(monkeypat
         },
     )
     assert unauth.status_code == 401
+
+
+def _sample_png_b64() -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (20, 40, 60)).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_summon_strips_data_uri_and_rejects_malformed_screenshot():
+    router = AsyncMock()
+    router.route.return_value = [
+        ProposedAction(
+            action_type=ActionType.ANSWER,
+            text="Looks good",
+            confidence=1.0,
+            risk_level="safe",
+            reason="Q&A",
+        )
+    ]
+    app = create_app("secret-tok", router, ExclusionRules([], []))
+    client = TestClient(app)
+
+    raw_b64 = _sample_png_b64()
+    data_uri = f"data:image/png;base64,{raw_b64}"
+
+    # HTTP valid data URI strips prefix and decodes patch/full images
+    ok_res = client.post(
+        "/summon",
+        headers={"Authorization": "Bearer secret-tok"},
+        json={
+            "prompt": "what is here",
+            "app_name": "Code",
+            "window_title": "main.py",
+            "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+            "screenshot_b64": data_uri,
+        },
+    )
+    assert ok_res.status_code == 200
+    call_kwargs = router.route.call_args.kwargs
+    assert call_kwargs["full_img"] is not None
+    assert call_kwargs["patch_img"] is not None
+    assert call_kwargs["screen_b64"] == raw_b64
+
+    # HTTP malformed base64 rejects with 400 and never calls router.route
+    router.route.reset_mock()
+    bad_res = client.post(
+        "/summon",
+        headers={"Authorization": "Bearer secret-tok"},
+        json={
+            "prompt": "what is here",
+            "app_name": "Code",
+            "window_title": "main.py",
+            "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+            "screenshot_b64": "!!!not-base64!!!",
+        },
+    )
+    assert bad_res.status_code == 400
+    router.route.assert_not_called()
+
+    # HTTP valid base64 of non-image bytes rejects with 400
+    bad_img_b64 = base64.b64encode(b"not an image").decode("ascii")
+    bad_img_res = client.post(
+        "/summon",
+        headers={"Authorization": "Bearer secret-tok"},
+        json={
+            "prompt": "what is here",
+            "app_name": "Code",
+            "window_title": "main.py",
+            "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+            "screenshot_b64": bad_img_b64,
+        },
+    )
+    assert bad_img_res.status_code == 400
+    router.route.assert_not_called()
+
+    # WS malformed screenshot emits error without calling router.route
+    with client.websocket_connect("/ws?token=secret-tok") as ws:
+        ws.send_json(
+            {
+                "type": "summon",
+                "request_id": "ws-bad-img",
+                "prompt": "explain",
+                "app_name": "Code",
+                "window_title": "main.py",
+                "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+                "screenshot_b64": "not-valid-base64@@@",
+            }
+        )
+        err_msg = ServerMessage.model_validate(ws.receive_json())
+        assert err_msg.type == "error"
+        assert err_msg.request_id == "ws-bad-img"
+        router.route.assert_not_called()
+
+        # WS valid data URI succeeds
+        ws.send_json(
+            {
+                "type": "summon",
+                "request_id": "ws-good-img",
+                "prompt": "explain",
+                "app_name": "Code",
+                "window_title": "main.py",
+                "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+                "screenshot_b64": data_uri,
+            }
+        )
+        ans_msg = ServerMessage.model_validate(ws.receive_json())
+        assert ans_msg.type == "answer"
+        assert router.route.call_args.kwargs["full_img"] is not None
+        assert router.route.call_args.kwargs["screen_b64"] == raw_b64
+
+
+def test_ws_confirm_unknown_request_id_returns_error():
+    router = AsyncMock()
+    app = create_app("ws-secret", router, ExclusionRules([], []))
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws?token=ws-secret") as ws:
+        ws.send_json({"type": "confirm", "request_id": "missing-id", "approved": True})
+        msg = ServerMessage.model_validate(ws.receive_json())
+        assert msg.type == "error"
+        assert msg.request_id == "missing-id"
+        assert "missing-id" in (msg.message or "")
+
+
+def test_ws_buffer_frame_records_via_recorder_and_reports_skipped_or_error(tmp_path):
+    router = AsyncMock()
+    rules = ExclusionRules(["1Password"], [])
+    raw_b64 = _sample_png_b64()
+
+    # Without recorder configured, valid buffer_frame is skipped (not falsely "buffered")
+    app_no_rec = create_app("ws-secret", router, rules, recorder=None)
+    with TestClient(app_no_rec).websocket_connect("/ws?token=ws-secret") as ws:
+        ws.send_json(
+            {
+                "type": "buffer_frame",
+                "request_id": "bf-norec",
+                "app_name": "Code",
+                "window_title": "main.py",
+                "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d0"},
+                "screenshot_b64": raw_b64,
+            }
+        )
+        msg = ServerMessage.model_validate(ws.receive_json())
+        assert msg.type == "status"
+        assert msg.message == "skipped"
+
+    # With recorder configured, stores valid non-excluded frames and rejects bad payloads
+    recorder = RollingBufferRecorder(tmp_path / "buf", max_bytes=1024 * 1024, rules=rules)
+    app_with_rec = create_app("ws-secret", router, rules, recorder=recorder)
+    with TestClient(app_with_rec).websocket_connect("/ws?token=ws-secret") as ws:
+        ws.send_json(
+            {
+                "type": "buffer_frame",
+                "request_id": "bf-ok",
+                "app_name": "Code",
+                "window_title": "main.py",
+                "cursor": {"x": 0.25, "y": 0.75, "monitor_id": "d1"},
+                "screenshot_b64": f"data:image/png;base64,{raw_b64}",
+                "payload": {"event_type": "click", "timestamp_ms": 12345},
+            }
+        )
+        ok_msg = ServerMessage.model_validate(ws.receive_json())
+        assert ok_msg.type == "status"
+        assert ok_msg.message == "buffered"
+        assert len(recorder.recent(10)) == 1
+        assert recorder.recent(10)[0].timestamp_ms == 12345
+        assert recorder.recent(10)[0].monitor_id == "d1"
+
+        # Missing screenshot_b64 returns error
+        ws.send_json(
+            {
+                "type": "buffer_frame",
+                "request_id": "bf-missing",
+                "app_name": "Code",
+                "window_title": "main.py",
+                "cursor": {"x": 0.25, "y": 0.75, "monitor_id": "d1"},
+            }
+        )
+        missing_msg = ServerMessage.model_validate(ws.receive_json())
+        assert missing_msg.type == "error"
+
+        # Excluded app skips without recording
+        ws.send_json(
+            {
+                "type": "buffer_frame",
+                "request_id": "bf-excl",
+                "app_name": "1Password",
+                "window_title": "Vault",
+                "cursor": {"x": 0.5, "y": 0.5, "monitor_id": "d1"},
+                "screenshot_b64": raw_b64,
+            }
+        )
+        excl_msg = ServerMessage.model_validate(ws.receive_json())
+        assert excl_msg.type == "status"
+        assert excl_msg.message == "skipped"
+        assert len(recorder.recent(10)) == 1

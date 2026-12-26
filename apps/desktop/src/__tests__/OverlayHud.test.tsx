@@ -285,6 +285,23 @@ describe("OverlayHud", () => {
           running: true,
         };
       }
+      if (cmd === "get_active_window") {
+        return {
+          app_name: "Code",
+          window_title: "main.py",
+          process_id: 100,
+          monitor_id: "primary",
+        };
+      }
+      if (cmd === "capture_monitor") {
+        return {
+          monitor: { id: "primary", x: 0, y: 0, width: 1920, height: 1080, scale_factor: 1 },
+          width: 1920,
+          height: 1080,
+          format: "png",
+          data_b64: "cG5n",
+        };
+      }
       return true;
     });
 
@@ -302,12 +319,20 @@ describe("OverlayHud", () => {
       await user.clear(box);
       await user.type(box, text);
       await user.click(screen.getByRole("button", { name: /^Run$/i }));
-      expect(screen.getByRole("button", { name: /^\.\.\.$/i })).toBeDisabled();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: /^\.\.\.$/i })).toBeDisabled()
+      );
     };
 
     // Non-terminal messages ("pong", "status") must not clear busy.
     await submitAndAssertBusy("Run task");
     expect(sent.length).toBe(1);
+    const payload = JSON.parse(sent[0]);
+    expect(payload.app_name).toBe("Code");
+    expect(payload.window_title).toBe("main.py");
+    expect(payload.screenshot_b64).toBe("cG5n");
+    // Context chips must be disabled while busy.
+    expect(screen.getByRole("button", { name: "Explain this" })).toBeDisabled();
     emit({ type: "pong", actions: [], requires_confirmation: false, payload: {} });
     expect(screen.getByRole("button", { name: /^\.\.\.$/i })).toBeDisabled();
     emit({
@@ -348,5 +373,210 @@ describe("OverlayHud", () => {
       payload: {},
     });
     expect(screen.getByTestId("qa-popover")).toHaveTextContent("Resolved explanation");
+  });
+
+  it("fails closed on summon when get_active_window fails or returns empty metadata", async () => {
+    const user = userEvent.setup();
+    const sent: string[] = [];
+    let latestWs: { onmessage: ((ev: { data: string }) => void) | null } | null = null;
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        latestWs = this;
+      }
+      send(data: string) {
+        sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    let winMode: "throw" | "empty" = "throw";
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_daemon_info") {
+        return {
+          host: "127.0.0.1",
+          port: 49152,
+          token: "tok",
+          http_url: "http://127.0.0.1:49152",
+          ws_url: "ws://127.0.0.1:49152/ws",
+          running: true,
+        };
+      }
+      if (cmd === "get_active_window") {
+        if (winMode === "throw") {
+          throw new Error("Wayland restricted");
+        }
+        return { app_name: "   ", window_title: "" };
+      }
+      return true;
+    });
+
+    render(<App initialState="command" />);
+    await waitFor(() => expect(latestWs).not.toBeNull());
+
+    const input = screen.getByPlaceholderText(/Ask about screen/i);
+    await user.type(input, "Explain screen");
+    await user.click(screen.getByRole("button", { name: /^Run$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/unable to verify active window/i)).toBeInTheDocument();
+    });
+    expect(sent).toHaveLength(0);
+    expect(screen.getByRole("button", { name: /^Run$/i })).toBeEnabled();
+
+    winMode = "empty";
+    await user.click(screen.getByRole("button", { name: /^Run$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/metadata is empty/i)).toBeInTheDocument();
+    });
+    expect(sent).toHaveLength(0);
+    expect(screen.getByRole("button", { name: /^Run$/i })).toBeEnabled();
+  });
+
+  it("retries daemon WebSocket connection with backoff after cold-start errors", async () => {
+    vi.useFakeTimers();
+    const instances: Array<{
+      onerror: (() => void) | null;
+      onclose: (() => void) | null;
+      onopen: (() => void) | null;
+    }> = [];
+
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(_url: string) {
+        instances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_daemon_info") {
+        return {
+          host: "127.0.0.1",
+          port: 49152,
+          token: "tok",
+          http_url: "http://127.0.0.1:49152",
+          ws_url: "ws://127.0.0.1:49152/ws",
+          running: true,
+        };
+      }
+      return true;
+    });
+
+    const { unmount } = render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(instances).toHaveLength(1);
+
+    // First disconnect schedules retry after 250ms.
+    act(() => {
+      instances[0].onerror?.();
+      instances[0].onclose?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(249);
+    });
+    expect(instances).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(instances).toHaveLength(2);
+
+    // Second disconnect backs off to 500ms.
+    act(() => {
+      instances[1].onclose?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(499);
+    });
+    expect(instances).toHaveLength(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(instances).toHaveLength(3);
+
+    // Unmount clears any pending timer so no extra attempt fires.
+    act(() => {
+      instances[2].onclose?.();
+    });
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(instances).toHaveLength(3);
+
+    vi.useRealTimers();
+  });
+
+  it("supports openclaw provider selection in CommandPill", async () => {
+    const user = userEvent.setup();
+    const onSubmitPrompt = vi.fn();
+
+    render(<App initialState="command" onSubmitPrompt={onSubmitPrompt} />);
+
+    const select = screen.getByLabelText("AI provider");
+    await user.selectOptions(select, "openclaw");
+    expect(select).toHaveValue("openclaw");
+
+    await user.type(screen.getByPlaceholderText(/Ask about screen/i), "Fix repo tests");
+    await user.click(screen.getByRole("button", { name: /^Run$/i }));
+    expect(onSubmitPrompt).toHaveBeenCalledWith("Fix repo tests", "openclaw");
+  });
+
+  it("does not transition to acting on approve when WS is disconnected", async () => {
+    const user = userEvent.setup();
+    const riskyAction: ProposedAction = {
+      action_type: "CLICK",
+      target: { x: 0.5, y: 0.5, monitor_id: "primary" },
+      confidence: 0.9,
+      risk_level: "risky",
+      reason: "Delete item",
+    };
+
+    render(<App initialState="confirm" initialAction={riskyAction} />);
+    await user.keyboard("{Enter}");
+
+    expect(screen.getByTestId("overlay-root")).toHaveAttribute("data-mode", "confirm");
+    expect(screen.getByText(/not connected/i)).toBeInTheDocument();
+  });
+
+  it("closes SettingsModal on Escape without aborting and syncs click-through from idle", async () => {
+    const user = userEvent.setup();
+
+    render(<App initialState="idle" initialSettingsOpen={true} />);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_click_through", { ignore: false });
+    });
+    expect(screen.getByTestId("settings-modal")).toBeInTheDocument();
+
+    invokeMock.mockClear();
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("settings-modal")).not.toBeInTheDocument();
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("abort_execution");
+    expect(invokeMock).toHaveBeenCalledWith("set_click_through", { ignore: true });
   });
 });

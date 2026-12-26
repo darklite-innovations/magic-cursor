@@ -219,3 +219,42 @@ def test_trainer_rejects_empty_dataset_and_resolve_device(tmp_path: Path):
     trainer = Trainer(net, tmp_path / "ckpts", device="cpu")
     with pytest.raises(ValueError):
         trainer.train_epoch(TrajectoryDataset([]))
+
+
+def test_dataset_skips_cross_monitor_transitions():
+    png_bytes = _make_quadrant_png()
+    frames = [
+        BufferFrame(
+            timestamp_ms=100,
+            app_name="Editor",
+            window_title="a.py",
+            monitor_id="d0",
+            cursor=NormalizedPoint(x=0.1, y=0.1, monitor_id="d0"),
+            image_bytes=png_bytes,
+            event_type="move",
+        ),
+        BufferFrame(
+            timestamp_ms=150,
+            app_name="Browser",
+            window_title="docs",
+            monitor_id="d1",
+            cursor=NormalizedPoint(x=0.8, y=0.8, monitor_id="d1"),
+            image_bytes=png_bytes,
+            event_type="click",
+        ),
+        BufferFrame(
+            timestamp_ms=200,
+            app_name="Browser",
+            window_title="docs",
+            monitor_id="d1",
+            cursor=NormalizedPoint(x=0.6, y=0.4, monitor_id="d1"),
+            image_bytes=png_bytes,
+            event_type="scroll",
+        ),
+    ]
+    dataset = TrajectoryDataset.from_buffer_frames(frames, history_dim=16)
+    # Cross-monitor pair (0 -> 1) is skipped; same-monitor pair (1 -> 2) is kept.
+    assert len(dataset) == 1
+    _, _, _, act, xy = dataset[0]
+    assert int(act.item()) == list(ActionType).index(ActionType.SCROLL)
+    assert torch.allclose(xy, torch.tensor([0.6, 0.4]))

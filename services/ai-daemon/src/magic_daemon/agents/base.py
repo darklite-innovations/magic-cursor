@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
+import getpass
 import hashlib
 import hmac
 import json
@@ -34,10 +35,25 @@ _PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _derive_local_key(salt: bytes) -> bytes:
-    """Derive a machine- and user-scoped symmetric key for local fallback storage."""
-    seed = f"{os.getuid() if hasattr(os, 'getuid') else os.getlogin()}:{Path.home()}:magic-pointer".encode("utf-8")
-    return hashlib.pbkdf2_hmac("sha256", seed, salt, 100_000, dklen=32)
+def _current_user_id() -> str:
+    """Return a stable local user identifier without requiring a controlling TTY."""
+    if hasattr(os, "getuid"):
+        return str(os.getuid())
+    try:
+        return getpass.getuser()
+    except Exception:
+        return "unknown"
+
+
+def _derive_local_keys(salt: bytes) -> tuple[bytes, bytes]:
+    """Derive independent encryption and MAC subkeys for local fallback obfuscation.
+
+    NOTE: When no OS keyring is available, the fallback store provides host-scoped
+    obfuscation and integrity checking rather than hardware-backed secret storage.
+    """
+    seed = f"{_current_user_id()}:{Path.home()}:magic-pointer".encode("utf-8")
+    derived = hashlib.pbkdf2_hmac("sha256", seed, salt, 100_000, dklen=64)
+    return derived[:32], derived[32:64]
 
 
 def _xor_stream(data: bytes, key: bytes, nonce: bytes) -> bytes:
@@ -56,7 +72,12 @@ def _xor_stream(data: bytes, key: bytes, nonce: bytes) -> bytes:
 
 
 class SecretVault:
-    """OS keychain-backed API key store with encrypted local file and env fallback."""
+    """OS keychain-backed API key store with host-scoped local fallback and env lookup.
+
+    When no OS keyring backend is available, secrets are stored in a 0600 local file
+    using PBKDF2-derived encryption/MAC subkeys. This fallback is host-scoped
+    obfuscation (not equivalent to a hardware or OS keyring).
+    """
 
     def __init__(
         self,
@@ -85,12 +106,12 @@ class SecretVault:
             nonce = base64.b64decode(envelope["nonce"])
             ciphertext = base64.b64decode(envelope["ciphertext"])
             mac = base64.b64decode(envelope["mac"])
-            key = _derive_local_key(salt)
-            expected_mac = hmac.new(key, nonce + ciphertext, hashlib.sha256).digest()
+            enc_key, mac_key = _derive_local_keys(salt)
+            expected_mac = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
             if not hmac.compare_digest(mac, expected_mac):
                 logger.warning("Local fallback secret store failed integrity check")
                 return {}
-            plaintext = _xor_stream(ciphertext, key, nonce).decode("utf-8")
+            plaintext = _xor_stream(ciphertext, enc_key, nonce).decode("utf-8")
             data = json.loads(plaintext)
             if isinstance(data, dict):
                 return {str(k): str(v) for k, v in data.items()}
@@ -102,10 +123,10 @@ class SecretVault:
         self.fallback_path.parent.mkdir(parents=True, exist_ok=True)
         salt = os.urandom(16)
         nonce = os.urandom(16)
-        key = _derive_local_key(salt)
+        enc_key, mac_key = _derive_local_keys(salt)
         plaintext = json.dumps(entries).encode("utf-8")
-        ciphertext = _xor_stream(plaintext, key, nonce)
-        mac = hmac.new(key, nonce + ciphertext, hashlib.sha256).digest()
+        ciphertext = _xor_stream(plaintext, enc_key, nonce)
+        mac = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
         envelope = {
             "v": 1,
             "salt": base64.b64encode(salt).decode("ascii"),
@@ -114,9 +135,14 @@ class SecretVault:
             "mac": base64.b64encode(mac).decode("ascii"),
         }
         tmp_path = self.fallback_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(envelope), encoding="utf-8")
-        os.chmod(tmp_path, 0o600)
-        tmp_path.replace(self.fallback_path)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(envelope))
+            tmp_path.replace(self.fallback_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         os.chmod(self.fallback_path, 0o600)
 
     def set_key(self, provider: str, api_key: str) -> None:

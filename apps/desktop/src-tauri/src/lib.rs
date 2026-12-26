@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 pub use daemon_manager::{DaemonInfo, DaemonLaunchConfig, DaemonManager};
-pub use os_bridge::{normalized_to_physical, MonitorBounds, OsBridge, WaylandCapability};
+pub use os_bridge::{
+    normalized_to_physical, ActiveWindowInfo, MonitorBounds, OsBridge, WaylandCapability,
+};
 pub use panic::PanicController;
 pub use wiggle::{WiggleConfig, WiggleDetector};
 
@@ -32,6 +34,66 @@ pub struct SummonOverlayResult {
     pub position: OverlayPosition,
     pub click_through: bool,
     pub placement_restricted: bool,
+}
+
+/// Base64-encoded monitor screenshot returned by the `capture_monitor` command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorCaptureResult {
+    pub monitor: MonitorBounds,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub data_b64: String,
+}
+
+/// Encodes raw bytes as standard RFC 4648 base64 without extra crate dependencies.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Pure helper returning active window metadata via `OsBridge`.
+pub fn get_active_window_info(state: &AppState) -> Result<ActiveWindowInfo, String> {
+    state.os_bridge.active_window().map_err(|e| e.to_string())
+}
+
+/// Pure helper capturing a monitor screenshot and encoding it as base64.
+pub fn capture_monitor_payload(
+    state: &AppState,
+    monitor_id: Option<&str>,
+) -> Result<MonitorCaptureResult, String> {
+    let capture = state
+        .os_bridge
+        .capture_monitor(monitor_id)
+        .map_err(|e| e.to_string())?;
+    Ok(MonitorCaptureResult {
+        monitor: capture.monitor,
+        width: capture.width,
+        height: capture.height,
+        format: capture.format,
+        data_b64: encode_base64(&capture.bytes),
+    })
 }
 
 /// Shared application state managed across Tauri commands and global hooks.
@@ -183,16 +245,16 @@ mod tauri_app {
         cursor_y: Option<f64>,
         monitor_id: Option<String>,
     ) -> Result<SummonOverlayResult, String> {
+        window
+            .set_ignore_cursor_events(false)
+            .map_err(|e| format!("failed to disable click-through: {e}"))?;
+
         let result = resolve_summon_state(
             &state,
             cursor_x,
             cursor_y,
             monitor_id.as_deref(),
         );
-
-        window
-            .set_ignore_cursor_events(false)
-            .map_err(|e| format!("failed to disable click-through: {e}"))?;
 
         if result.placement_restricted {
             let _ = window.center();
@@ -214,16 +276,29 @@ mod tauri_app {
         state: tauri::State<'_, AppState>,
         ignore: bool,
     ) -> Result<bool, String> {
-        state.set_click_through_flag(ignore);
         window
             .set_ignore_cursor_events(ignore)
             .map_err(|e| format!("failed to set click-through={ignore}: {e}"))?;
+        state.set_click_through_flag(ignore);
         Ok(ignore)
     }
 
     #[tauri::command]
     fn get_daemon_info(state: tauri::State<'_, AppState>) -> Result<DaemonInfo, String> {
         Ok(state.daemon_manager.info())
+    }
+
+    #[tauri::command]
+    fn get_active_window(state: tauri::State<'_, AppState>) -> Result<ActiveWindowInfo, String> {
+        get_active_window_info(&state)
+    }
+
+    #[tauri::command]
+    fn capture_monitor(
+        state: tauri::State<'_, AppState>,
+        monitor_id: Option<String>,
+    ) -> Result<MonitorCaptureResult, String> {
+        capture_monitor_payload(&state, monitor_id.as_deref())
     }
 
     #[tauri::command]
@@ -262,7 +337,11 @@ mod tauri_app {
             .setup(move |app| {
                 if let Some(window) = app.get_webview_window("overlay") {
                     // Enforce strict idle click-through immediately at launch.
-                    let _ = window.set_ignore_cursor_events(true);
+                    if let Err(err) = window.set_ignore_cursor_events(true) {
+                        eprintln!(
+                            "magic-pointer: failed to enable startup click-through: {err}"
+                        );
+                    }
                 }
 
                 // Restore strict idle click-through whenever global Esc abort fires.
@@ -284,6 +363,8 @@ mod tauri_app {
                 summon_overlay,
                 set_click_through,
                 get_daemon_info,
+                get_active_window,
+                capture_monitor,
                 abort_execution,
             ])
             .run(tauri::generate_context!())
@@ -418,5 +499,33 @@ mod tests {
         assert!(abort_execution_state(&state));
         assert!(state.panic_controller.is_aborted());
         assert!(state.is_click_through());
+    }
+
+    #[test]
+    fn test_get_active_window_info_and_encode_base64() {
+        let daemon = Arc::new(DaemonManager::new(DaemonLaunchConfig::default()).unwrap());
+        let bridge = Box::new(StubBridge {
+            monitors: vec![MonitorBounds {
+                id: "primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            }],
+        });
+        let state = AppState::new(daemon, bridge, None);
+
+        let info = get_active_window_info(&state).expect("active window should succeed");
+        assert_eq!(info.app_name, "Test");
+        assert_eq!(info.window_title, "Window");
+        assert_eq!(info.process_id, Some(1));
+        assert_eq!(info.monitor_id.as_deref(), Some("primary"));
+
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"Magic!"), "TWFnaWMh");
     }
 }

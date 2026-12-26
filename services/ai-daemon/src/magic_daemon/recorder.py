@@ -89,10 +89,16 @@ class RollingBufferRecorder:
         """Reload persisted frames from storage_dir while enforcing exclusions and max_bytes."""
         if not self.frames_dir.exists():
             return
+        frames_root = self.frames_dir.resolve()
         for meta_path in sorted(self.frames_dir.glob("*.json")):
             try:
                 raw = json.loads(meta_path.read_text(encoding="utf-8"))
-                img_path = self.frames_dir / str(raw["image_file"])
+                image_file = str(raw["image_file"])
+                if not image_file or Path(image_file).name != image_file:
+                    continue
+                img_path = (self.frames_dir / image_file).resolve()
+                if not img_path.is_relative_to(frames_root):
+                    continue
                 if not img_path.exists():
                     meta_path.unlink(missing_ok=True)
                     continue

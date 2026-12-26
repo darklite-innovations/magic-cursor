@@ -8,9 +8,11 @@ import { QaPopover } from "./components/QaPopover";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   DEFAULT_SETTINGS,
+  type ActiveWindowInfo,
   type ClientMessage,
   type DaemonInfo,
   type HudMode,
+  type MonitorCaptureResult,
   type NormalizedPoint,
   type ProposedAction,
   type ProviderId,
@@ -34,6 +36,72 @@ export interface AppProps {
 }
 
 const DEFAULT_CURSOR: NormalizedPoint = { x: 0.5, y: 0.5, monitor_id: "primary" };
+const WS_RETRY_INITIAL_MS = 250;
+const WS_RETRY_MAX_MS = 5000;
+const WS_MAX_RETRIES = 12;
+
+type SummonContextResult =
+  | {
+      ok: true;
+      app_name: string;
+      window_title: string;
+      screenshot_b64?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+async function collectSummonContext(monitorId: string): Promise<SummonContextResult> {
+  let activeWindow: ActiveWindowInfo | null | undefined;
+  try {
+    activeWindow = await invoke<ActiveWindowInfo>("get_active_window");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: `Blocked: unable to verify active window for privacy exclusions (${detail})`,
+    };
+  }
+
+  const appName =
+    activeWindow && typeof activeWindow === "object" && typeof activeWindow.app_name === "string"
+      ? activeWindow.app_name.trim()
+      : "";
+  const windowTitle =
+    activeWindow &&
+    typeof activeWindow === "object" &&
+    typeof activeWindow.window_title === "string"
+      ? activeWindow.window_title.trim()
+      : "";
+
+  if (!appName && !windowTitle) {
+    return {
+      ok: false,
+      error: "Blocked: active window metadata is empty; cannot verify privacy exclusions",
+    };
+  }
+
+  let screenshotB64: string | undefined;
+  try {
+    const capture = await invoke<MonitorCaptureResult>("capture_monitor", {
+      monitorId: activeWindow?.monitor_id || monitorId,
+    });
+    if (capture && typeof capture === "object" && typeof capture.data_b64 === "string" && capture.data_b64.length > 0) {
+      screenshotB64 = capture.data_b64;
+    }
+  } catch {
+    // Screen capture is optional when OS capture permissions are unavailable;
+    // active window metadata has already been verified above.
+  }
+
+  return {
+    ok: true,
+    app_name: appName,
+    window_title: windowTitle,
+    screenshot_b64: screenshotB64,
+  };
+}
 
 function buildInitialActions(
   initialAction?: ProposedAction | null,
@@ -164,17 +232,38 @@ export default function App({
 
   useEffect(() => {
     let cancelled = false;
+    let retryAttempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleReconnect = () => {
+      if (cancelled || retryTimer !== null || retryAttempt >= WS_MAX_RETRIES) {
+        return;
+      }
+      const delay = Math.min(WS_RETRY_MAX_MS, WS_RETRY_INITIAL_MS * 2 ** retryAttempt);
+      retryAttempt += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connectDaemon();
+      }, delay);
+    };
 
     const connectDaemon = async () => {
       try {
         const info = await invoke<DaemonInfo>("get_daemon_info");
-        if (cancelled || !info || !info.running || !info.ws_url || !info.token) {
+        if (cancelled) {
+          return;
+        }
+        if (!info || !info.running || !info.ws_url || !info.token) {
+          scheduleReconnect();
           return;
         }
         const url = `${info.ws_url}?token=${encodeURIComponent(info.token)}`;
         const ws = new WebSocket(url);
         wsRef.current = ws;
 
+        ws.onopen = () => {
+          retryAttempt = 0;
+        };
         ws.onmessage = (event) => {
           try {
             const parsed = JSON.parse(String(event.data)) as ServerMessage;
@@ -183,13 +272,25 @@ export default function App({
             setErrorMessage("Received malformed message from daemon");
           }
         };
+        ws.onerror = () => {
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          if (!cancelled) {
+            scheduleReconnect();
+          }
+        };
         ws.onclose = () => {
           if (wsRef.current === ws) {
             wsRef.current = null;
           }
+          if (!cancelled) {
+            scheduleReconnect();
+          }
         };
       } catch {
         // Standalone / test environments may run without an active Tauri daemon.
+        scheduleReconnect();
       }
     };
 
@@ -197,12 +298,34 @@ export default function App({
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
     };
   }, [handleServerMessage]);
+
+  useEffect(() => {
+    if (initialSettingsOpen && initialState === "idle") {
+      void safeSetClickThrough(false);
+    }
+  }, [initialSettingsOpen, initialState]);
+
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+    void safeSetClickThrough(false);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (mode === "idle") {
+      void safeSetClickThrough(true);
+    }
+  }, [mode]);
 
   const handleAbort = useCallback(async () => {
     setBusy(false);
@@ -220,59 +343,83 @@ export default function App({
 
   const handleApprove = useCallback(async () => {
     const approved = actions;
-    sendWsMessage({
+    const sent = sendWsMessage({
       type: "confirm",
       request_id: requestIdRef.current,
       approved: true,
     });
+    if (!sent && !onApprove) {
+      setErrorMessage("Daemon WebSocket is not connected");
+      return;
+    }
     setMode("acting");
     setStatusMessage("Approved — executing action...");
     await onApprove?.(approved);
   }, [actions, onApprove, sendWsMessage]);
 
-  const handleSubmitPrompt = useCallback(
-    async (text: string) => {
+  const dispatchSummon = useCallback(
+    async (
+      text: string,
+      options: { mode?: "auto" | "action" | "qa"; callback?: (p: string, prov: ProviderId) => void | Promise<void> }
+    ) => {
       setErrorMessage(null);
       const reqId = makeRequestId();
       requestIdRef.current = reqId;
-      const sent = sendWsMessage({
+      const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+
+      if (!wsOpen) {
+        if (!options.callback) {
+          setErrorMessage("Daemon WebSocket is not connected");
+        }
+        await options.callback?.(text, settings.defaultProvider);
+        return;
+      }
+
+      const ctx = await collectSummonContext(cursor.monitor_id);
+      if (!ctx.ok) {
+        setBusy(false);
+        setErrorMessage(ctx.error);
+        return;
+      }
+
+      const msg: ClientMessage = {
         type: "summon",
         request_id: reqId,
         prompt: text,
         provider: settings.defaultProvider,
+        app_name: ctx.app_name,
+        window_title: ctx.window_title,
         cursor,
-      });
+        ...(ctx.screenshot_b64 ? { screenshot_b64: ctx.screenshot_b64 } : {}),
+        ...(options.mode ? { payload: { mode: options.mode } } : {}),
+      };
+
+      const sent = sendWsMessage(msg);
       if (sent) {
         setBusy(true);
-      } else if (!onSubmitPrompt) {
-        setErrorMessage("Daemon WebSocket is not connected");
+      } else {
+        setBusy(false);
+        if (!options.callback) {
+          setErrorMessage("Daemon WebSocket is not connected");
+        }
       }
-      await onSubmitPrompt?.(text, settings.defaultProvider);
+      await options.callback?.(text, settings.defaultProvider);
     },
-    [cursor, onSubmitPrompt, sendWsMessage, settings.defaultProvider]
+    [cursor, sendWsMessage, settings.defaultProvider]
+  );
+
+  const handleSubmitPrompt = useCallback(
+    async (text: string) => {
+      await dispatchSummon(text, { callback: onSubmitPrompt });
+    },
+    [dispatchSummon, onSubmitPrompt]
   );
 
   const handleFollowUp = useCallback(
     async (question: string) => {
-      setErrorMessage(null);
-      const reqId = makeRequestId();
-      requestIdRef.current = reqId;
-      const sent = sendWsMessage({
-        type: "summon",
-        request_id: reqId,
-        prompt: question,
-        provider: settings.defaultProvider,
-        cursor,
-        payload: { mode: "qa" },
-      });
-      if (sent) {
-        setBusy(true);
-      } else if (!onFollowUp) {
-        setErrorMessage("Daemon WebSocket is not connected");
-      }
-      await onFollowUp?.(question, settings.defaultProvider);
+      await dispatchSummon(question, { mode: "qa", callback: onFollowUp });
     },
-    [cursor, onFollowUp, sendWsMessage, settings.defaultProvider]
+    [dispatchSummon, onFollowUp]
   );
 
   const handleSaveSettings = useCallback(
@@ -305,6 +452,15 @@ export default function App({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (settingsOpen) {
+          event.preventDefault();
+          const hasActiveExecution = mode === "acting" || mode === "confirm";
+          handleCloseSettings();
+          if (hasActiveExecution) {
+            void handleAbort();
+          }
+          return;
+        }
         if (!isIdle) {
           event.preventDefault();
           void handleAbort();
@@ -323,7 +479,7 @@ export default function App({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleAbort, handleApprove, isIdle, mode, settingsOpen]);
+  }, [handleAbort, handleApprove, handleCloseSettings, isIdle, mode, settingsOpen]);
 
   return (
     <div
@@ -357,7 +513,7 @@ export default function App({
                 setSettings((prev) => ({ ...prev, defaultProvider }))
               }
               onSubmit={(text) => void handleSubmitPrompt(text)}
-              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenSettings={handleOpenSettings}
               onAbort={() => void handleAbort()}
             />
           ) : null}
@@ -395,7 +551,7 @@ export default function App({
           settings={settings}
           onSave={handleSaveSettings}
           onStartTraining={() => void handleStartTraining()}
-          onClose={() => setSettingsOpen(false)}
+          onClose={handleCloseSettings}
         />
       ) : null}
     </div>

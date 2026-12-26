@@ -36,9 +36,12 @@ pub(crate) fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), OsBridgeE
 mod native {
     use std::ffi::c_void;
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::super::resolve_monitor;
     use super::*;
+
+    static CAPTURE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -221,8 +224,9 @@ end tell
                 .unwrap_or(0)
                 + 1;
 
+            let seq = CAPTURE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_path = std::env::temp_dir().join(format!(
-                "magic-pointer-macos-{}.png",
+                "magic-pointer-macos-{}-{seq}.png",
                 std::process::id()
             ));
             let tmp_str = tmp_path.to_string_lossy().to_string();
