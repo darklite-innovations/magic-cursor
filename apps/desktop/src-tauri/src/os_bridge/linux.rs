@@ -60,7 +60,7 @@ pub fn detect_wayland_status_from_env(
             || lower_comp == "unknown");
 
     let ydotool_ready = ydotool_socket
-        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
+        .map(|p| !p.trim().is_empty() && is_usable_ydotool_socket(Path::new(p)))
         .unwrap_or(false);
 
     WaylandCapability {
@@ -104,22 +104,54 @@ pub fn detect_wayland_status() -> WaylandCapability {
     )
 }
 
-fn find_ydotool_socket() -> Option<String> {
-    if let Ok(explicit) = std::env::var("YDOTOOL_SOCKET") {
-        if !explicit.trim().is_empty() {
-            return Some(explicit);
+fn is_usable_ydotool_socket(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return false;
         }
+        std::os::unix::net::UnixStream::connect(path).is_ok()
     }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
 
+fn ydotool_socket_candidates(
+    explicit: Option<&str>,
+    runtime_dir: Option<&str>,
+) -> Vec<String> {
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![exp.to_string()];
+    }
     let mut candidates = vec![
         "/tmp/.ydotool_socket".to_string(),
         "/run/ydotoold/socket".to_string(),
     ];
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        candidates.push(format!("{runtime_dir}/.ydotool_socket"));
+    if let Some(dir) = runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(format!("{dir}/.ydotool_socket"));
     }
+    candidates
+}
 
-    candidates.into_iter().find(|path| Path::new(path).exists())
+fn find_ydotool_socket() -> Option<String> {
+    let explicit = std::env::var("YDOTOOL_SOCKET").ok();
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    ydotool_socket_candidates(explicit.as_deref(), runtime_dir.as_deref())
+        .into_iter()
+        .find(|path| is_usable_ydotool_socket(Path::new(path)))
+}
+
+fn apply_ydotool_socket_env<'a>(cmd: &'a mut Command, socket: Option<&str>) -> &'a mut Command {
+    if let Some(sock) = socket.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("YDOTOOL_SOCKET", sock);
+    }
+    cmd
 }
 
 /// Checks `/dev/uinput`, `ydotool` CLI availability, and socket presence for Wayland input setup.
@@ -132,7 +164,7 @@ pub fn check_ydotool_udev_setup() -> UdevSetupStatus {
             .open(uinput)
             .is_ok();
     let ydotool_binary_found = command_exists("ydotool");
-    let socket_path = find_ydotool_socket().filter(|p| Path::new(p).exists());
+    let socket_path = find_ydotool_socket();
 
     let setup_hint = if socket_path.is_some() && ydotool_binary_found {
         "ydotool daemon and socket ready".to_string()
@@ -208,17 +240,20 @@ impl LinuxOsBridge {
     }
 
     fn inject_wayland(&self, monitors: &[MonitorBounds], action: &InputAction) -> Result<(), OsBridgeError> {
-        let cap = detect_wayland_status();
-        if !cap.ydotool_ready {
+        let socket = find_ydotool_socket();
+        let Some(socket_path) = socket.as_deref() else {
             let setup = check_ydotool_udev_setup();
             return Err(OsBridgeError::PermissionDenied(format!(
                 "Wayland synthetic input requires ydotool daemon: {}",
                 setup.setup_hint
             )));
-        }
+        };
 
         let run_ydotool = |args: &[&str]| -> Result<(), OsBridgeError> {
-            let output = Command::new("ydotool").args(args).output()?;
+            let mut cmd = Command::new("ydotool");
+            cmd.args(args);
+            apply_ydotool_socket_env(&mut cmd, Some(socket_path));
+            let output = cmd.output()?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -608,5 +643,67 @@ _NET_WM_PID(CARDINAL) = 4242
         let bridge = LinuxOsBridge::new();
         let status = bridge.check_permissions();
         assert!(status.is_ok());
+    }
+
+    #[test]
+    fn test_ydotool_socket_candidates_and_env_forwarding() {
+        assert_eq!(
+            ydotool_socket_candidates(Some("/custom/ydotool.sock"), Some("/run/user/1000")),
+            vec!["/custom/ydotool.sock".to_string()]
+        );
+        assert_eq!(
+            ydotool_socket_candidates(None, Some("/run/user/1000")),
+            vec![
+                "/tmp/.ydotool_socket".to_string(),
+                "/run/ydotoold/socket".to_string(),
+                "/run/user/1000/.ydotool_socket".to_string(),
+            ]
+        );
+
+        let mut cmd = Command::new("ydotool");
+        apply_ydotool_socket_env(&mut cmd, Some("/run/ydotoold/socket"));
+        let forwarded = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "YDOTOOL_SOCKET")
+            .and_then(|(_, v)| v)
+            .and_then(|v| v.to_str());
+        assert_eq!(forwarded, Some("/run/ydotoold/socket"));
+
+        let mut cmd_none = Command::new("ydotool");
+        apply_ydotool_socket_env(&mut cmd_none, None);
+        assert!(cmd_none
+            .get_envs()
+            .all(|(k, _)| k != "YDOTOOL_SOCKET"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_usable_ydotool_socket_checks_socket_type_and_listener() {
+        let dir = std::env::temp_dir().join(format!("magic-pointer-sock-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let regular_file = dir.join("not_a_socket");
+        std::fs::write(&regular_file, b"hello").unwrap();
+        assert!(!is_usable_ydotool_socket(&regular_file));
+
+        let sock_path = dir.join("ydotool.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        assert!(is_usable_ydotool_socket(&sock_path));
+        drop(listener);
+        // Parallel tests calling Command::new(...) may briefly hold an O_CLOEXEC copy
+        // of the listener fd between fork() and exec(). Wait briefly for release.
+        let mut stale_rejected = false;
+        for _ in 0..50 {
+            if !is_usable_ydotool_socket(&sock_path) {
+                stale_rejected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(sock_path.exists());
+        assert!(stale_rejected, "stale Unix socket should not be treated as usable");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

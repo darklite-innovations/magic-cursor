@@ -13,11 +13,53 @@ impl MacOsBridge {
     }
 }
 
+/// Parses `(width, height)` from a PNG file's IHDR header.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), OsBridgeError> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return Err(OsBridgeError::CaptureFailed(
+            "invalid PNG data returned by screencapture".to_string(),
+        ));
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err(OsBridgeError::CaptureFailed(
+            "captured PNG reported zero dimensions".to_string(),
+        ));
+    }
+    Ok((width, height))
+}
+
 #[cfg(target_os = "macos")]
 mod native {
+    use std::ffi::c_void;
     use std::process::Command;
 
+    use super::super::resolve_monitor;
     use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -27,6 +69,16 @@ mod native {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *const c_void);
     }
 
     pub fn check_macos_permissions() -> PermissionStatus {
@@ -106,9 +158,49 @@ end tell
                 }
             }
         }
-        Err(OsBridgeError::CaptureFailed(
-            "macOS monitor enumeration requires the `native-capture` feature".to_string(),
-        ))
+
+        const MAX_DISPLAYS: usize = 32;
+        let mut ids = [0u32; MAX_DISPLAYS];
+        let mut count: u32 = 0;
+        // SAFETY: `ids` has capacity `MAX_DISPLAYS` and `count` is a valid out-pointer.
+        let status = unsafe {
+            CGGetActiveDisplayList(MAX_DISPLAYS as u32, ids.as_mut_ptr(), &mut count)
+        };
+        if status != 0 || count == 0 {
+            return Err(OsBridgeError::CaptureFailed(
+                "CoreGraphics display enumeration failed".to_string(),
+            ));
+        }
+
+        let mut monitors = Vec::with_capacity(count as usize);
+        for &display_id in &ids[..(count as usize).min(MAX_DISPLAYS)] {
+            // SAFETY: `display_id` was returned by `CGGetActiveDisplayList`.
+            let bounds = unsafe { CGDisplayBounds(display_id) };
+            let scale_factor = unsafe {
+                let mode = CGDisplayCopyDisplayMode(display_id);
+                if mode.is_null() {
+                    1.0
+                } else {
+                    let logical_w = CGDisplayModeGetWidth(mode);
+                    let pixel_w = CGDisplayModeGetPixelWidth(mode);
+                    CGDisplayModeRelease(mode);
+                    if logical_w > 0 && pixel_w > 0 {
+                        pixel_w as f64 / logical_w as f64
+                    } else {
+                        1.0
+                    }
+                }
+            };
+            monitors.push(MonitorBounds {
+                id: format!("display-{display_id}"),
+                x: bounds.origin.x.round() as i32,
+                y: bounds.origin.y.round() as i32,
+                width: bounds.size.width.max(0.0).round() as u32,
+                height: bounds.size.height.max(0.0).round() as u32,
+                scale_factor,
+            });
+        }
+        Ok(monitors)
     }
 
     pub fn macos_capture_monitor(
@@ -121,14 +213,21 @@ end tell
 
         #[cfg(not(feature = "native-capture"))]
         {
-            let _ = monitor_id;
+            let monitors = macos_monitors()?;
+            let monitor = resolve_monitor(&monitors, monitor_id)?.clone();
+            let display_index = monitors
+                .iter()
+                .position(|m| m.id == monitor.id)
+                .unwrap_or(0)
+                + 1;
+
             let tmp_path = std::env::temp_dir().join(format!(
                 "magic-pointer-macos-{}.png",
                 std::process::id()
             ));
             let tmp_str = tmp_path.to_string_lossy().to_string();
             let status = Command::new("screencapture")
-                .args(["-x", "-t", "png", &tmp_str])
+                .args(["-x", "-t", "png", "-D", &display_index.to_string(), &tmp_str])
                 .status()?;
             if !status.success() {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -138,17 +237,11 @@ end tell
             }
             let bytes = std::fs::read(&tmp_path)?;
             let _ = std::fs::remove_file(&tmp_path);
+            let (width, height) = parse_png_dimensions(&bytes)?;
             Ok(ScreenCapture {
-                monitor: MonitorBounds {
-                    id: "main".to_string(),
-                    x: 0,
-                    y: 0,
-                    width: 0,
-                    height: 0,
-                    scale_factor: 1.0,
-                },
-                width: 0,
-                height: 0,
+                monitor,
+                width,
+                height,
                 format: "png".to_string(),
                 bytes,
             })
@@ -227,5 +320,31 @@ impl OsBridge for MacOsBridge {
                 "MacOsBridge is only available on macOS".to_string(),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_png_dimensions_valid_and_invalid() {
+        let mut png = Vec::with_capacity(24);
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2560u32.to_be_bytes());
+        png.extend_from_slice(&1440u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&png).unwrap(), (2560, 1440));
+
+        assert!(parse_png_dimensions(&png[..16]).is_err());
+
+        let mut zero_png = png.clone();
+        zero_png[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(parse_png_dimensions(&zero_png).is_err());
+
+        let mut bad_sig = png;
+        bad_sig[0] = b'X';
+        assert!(parse_png_dimensions(&bad_sig).is_err());
     }
 }
