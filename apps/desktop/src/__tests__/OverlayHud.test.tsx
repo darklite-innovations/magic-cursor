@@ -1,8 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
-import type { ProposedAction } from "../types";
+import type { ProposedAction, ServerMessage } from "../types";
 
 const invokeMock = vi.fn();
 
@@ -32,6 +32,10 @@ describe("OverlayHud", () => {
       }
       return null;
     });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("renders idle state without blocking pointer events", () => {
@@ -210,5 +214,139 @@ describe("OverlayHud", () => {
     await user.click(screen.getByRole("button", { name: /Send/i }));
 
     expect(onFollowUp).toHaveBeenCalledWith("Show an example", "gemini");
+  });
+
+  it("updates training status immediately and preserves it on Save Settings", async () => {
+    const user = userEvent.setup();
+    const onSaveSettings = vi.fn();
+
+    render(
+      <App initialState="command" initialSettingsOpen={true} onSaveSettings={onSaveSettings} />
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Local Training/i }));
+    expect(screen.getByTestId("training-status")).toHaveTextContent("idle");
+
+    await user.click(screen.getByRole("button", { name: /Start Local Training/i }));
+    expect(screen.getByTestId("training-status")).toHaveTextContent("training");
+    expect(screen.getByRole("button", { name: /Training\.\.\./i })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /Save Settings/i }));
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+    expect(onSaveSettings.mock.calls[0][0].training.status).toBe("training");
+
+    await user.click(screen.getByRole("button", { name: /Open settings/i }));
+    await user.click(screen.getByRole("tab", { name: /Local Training/i }));
+    expect(screen.getByTestId("training-status")).toHaveTextContent("training");
+  });
+
+  it("does not stick busy when WS is disconnected and clears busy only on terminal messages", async () => {
+    const user = userEvent.setup();
+
+    // Part 1: disconnected WS does not leave busy stuck true.
+    const { unmount } = render(<App initialState="command" />);
+    const input = screen.getByPlaceholderText(/Ask about screen/i);
+    await user.type(input, "Check layout");
+    await user.click(screen.getByRole("button", { name: /^Run$/i }));
+
+    expect(screen.getByRole("button", { name: /^Run$/i })).toBeEnabled();
+    expect(screen.getByText(/not connected/i)).toBeInTheDocument();
+    unmount();
+
+    // Part 2: connected WS keeps busy across pong/status and clears on error/answer/aborted.
+    const sent: string[] = [];
+    let latestWs: { onmessage: ((ev: { data: string }) => void) | null } | null = null;
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(_url: string) {
+        latestWs = this;
+      }
+      send(data: string) {
+        sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_daemon_info") {
+        return {
+          host: "127.0.0.1",
+          port: 49152,
+          token: "test-session-token",
+          http_url: "http://127.0.0.1:49152",
+          ws_url: "ws://127.0.0.1:49152/ws",
+          running: true,
+        };
+      }
+      return true;
+    });
+
+    const emit = (msg: ServerMessage) => {
+      act(() => {
+        latestWs?.onmessage?.({ data: JSON.stringify(msg) });
+      });
+    };
+
+    render(<App initialState="command" />);
+    await waitFor(() => expect(latestWs).not.toBeNull());
+
+    const submitAndAssertBusy = async (text: string) => {
+      const box = screen.getByPlaceholderText(/Ask about screen/i);
+      await user.clear(box);
+      await user.type(box, text);
+      await user.click(screen.getByRole("button", { name: /^Run$/i }));
+      expect(screen.getByRole("button", { name: /^\.\.\.$/i })).toBeDisabled();
+    };
+
+    // Non-terminal messages ("pong", "status") must not clear busy.
+    await submitAndAssertBusy("Run task");
+    expect(sent.length).toBe(1);
+    emit({ type: "pong", actions: [], requires_confirmation: false, payload: {} });
+    expect(screen.getByRole("button", { name: /^\.\.\.$/i })).toBeDisabled();
+    emit({
+      type: "status",
+      actions: [],
+      requires_confirmation: false,
+      message: "buffered",
+      payload: {},
+    });
+    expect(screen.getByRole("button", { name: /^\.\.\.$/i })).toBeDisabled();
+    expect(screen.getByText("buffered")).toBeInTheDocument();
+
+    // Terminal "error" clears busy.
+    emit({
+      type: "error",
+      actions: [],
+      requires_confirmation: false,
+      message: "Provider timeout",
+      payload: {},
+    });
+    expect(screen.getByRole("button", { name: /^Run$/i })).toBeEnabled();
+    expect(screen.getByText("Provider timeout")).toBeInTheDocument();
+
+    // Terminal "answer" clears busy and opens QaPopover.
+    await submitAndAssertBusy("Explain error");
+    emit({
+      type: "answer",
+      actions: [
+        {
+          action_type: "ANSWER",
+          text: "Resolved explanation",
+          confidence: 0.9,
+          risk_level: "safe",
+          reason: "Explained",
+        },
+      ],
+      requires_confirmation: false,
+      payload: {},
+    });
+    expect(screen.getByTestId("qa-popover")).toHaveTextContent("Resolved explanation");
   });
 });

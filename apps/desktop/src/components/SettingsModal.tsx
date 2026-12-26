@@ -17,14 +17,17 @@ export function SettingsModal({
   onClose,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>("keys");
-  const [draft, setDraft] = useState<SettingsState>(() => ({
-    ...settings,
+  const [draft, setDraft] = useState<Omit<SettingsState, "training">>(() => ({
+    defaultProvider: settings.defaultProvider,
     byok: { ...settings.byok },
+    openClawEnabled: settings.openClawEnabled,
+    openClawPath: settings.openClawPath,
     exclusions: {
       app_names: [...settings.exclusions.app_names],
       title_patterns: [...settings.exclusions.title_patterns],
     },
-    training: { ...settings.training },
+    useCustomPython: settings.useCustomPython,
+    customPythonPath: settings.customPythonPath,
   }));
 
   const [appNamesText, setAppNamesText] = useState(() =>
@@ -47,6 +50,8 @@ export function SettingsModal({
           .map((s) => s.trim())
           .filter(Boolean),
       },
+      // Preserve live training metrics/status rather than overwriting with stale modal state.
+      training: settings.training,
     };
     onSave(next);
     onClose();
@@ -273,33 +278,35 @@ export function SettingsModal({
               <div className="mp-metrics-grid">
                 <div className="mp-metric-card">
                   <div className="mp-metric-label">Status</div>
-                  <div className="mp-metric-value">{draft.training.status}</div>
+                  <div className="mp-metric-value" data-testid="training-status">
+                    {settings.training.status}
+                  </div>
                 </div>
                 <div className="mp-metric-card">
                   <div className="mp-metric-label">Device</div>
-                  <div className="mp-metric-value">{draft.training.device}</div>
+                  <div className="mp-metric-value">{settings.training.device}</div>
                 </div>
                 <div className="mp-metric-card">
                   <div className="mp-metric-label">Epoch</div>
                   <div className="mp-metric-value">
-                    {draft.training.epoch} / {draft.training.totalEpochs}
+                    {settings.training.epoch} / {settings.training.totalEpochs}
                   </div>
                 </div>
                 <div className="mp-metric-card">
                   <div className="mp-metric-label">Samples</div>
-                  <div className="mp-metric-value">{draft.training.samples}</div>
+                  <div className="mp-metric-value">{settings.training.samples}</div>
                 </div>
                 <div className="mp-metric-card">
                   <div className="mp-metric-label">Loss</div>
                   <div className="mp-metric-value">
-                    {draft.training.loss !== null ? draft.training.loss.toFixed(4) : "—"}
+                    {settings.training.loss !== null ? settings.training.loss.toFixed(4) : "—"}
                   </div>
                 </div>
                 <div className="mp-metric-card">
                   <div className="mp-metric-label">Accuracy</div>
                   <div className="mp-metric-value">
-                    {draft.training.accuracy !== null
-                      ? `${(draft.training.accuracy * 100).toFixed(1)}%`
+                    {settings.training.accuracy !== null
+                      ? `${(settings.training.accuracy * 100).toFixed(1)}%`
                       : "—"}
                   </div>
                 </div>
@@ -309,9 +316,9 @@ export function SettingsModal({
                   type="button"
                   className="mp-btn mp-btn-primary"
                   onClick={onStartTraining}
-                  disabled={draft.training.status === "training"}
+                  disabled={settings.training.status === "training"}
                 >
-                  {draft.training.status === "training"
+                  {settings.training.status === "training"
                     ? "Training..."
                     : "Start Local Training"}
                 </button>

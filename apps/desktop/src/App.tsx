@@ -93,6 +93,8 @@ export default function App({
 
   const wsRef = useRef<WebSocket | null>(null);
   const requestIdRef = useRef<string | null>(null);
+  const trainingRef = useRef(settings.training);
+  trainingRef.current = settings.training;
 
   const isIdle = mode === "idle" && !settingsOpen;
   const primaryAction = actions[0] ?? null;
@@ -107,11 +109,10 @@ export default function App({
   }, []);
 
   const handleServerMessage = useCallback((msg: ServerMessage) => {
-    setBusy(false);
-    setErrorMessage(null);
-
     switch (msg.type) {
       case "confirm_request":
+        setBusy(false);
+        setErrorMessage(null);
         requestIdRef.current = msg.request_id ?? null;
         setActions(msg.actions);
         setMode("confirm");
@@ -119,6 +120,8 @@ export default function App({
         void safeSetClickThrough(false);
         break;
       case "answer":
+        setBusy(false);
+        setErrorMessage(null);
         requestIdRef.current = msg.request_id ?? null;
         setActions(msg.actions);
         setMode("answer");
@@ -126,6 +129,8 @@ export default function App({
         void safeSetClickThrough(false);
         break;
       case "action":
+        setBusy(false);
+        setErrorMessage(null);
         requestIdRef.current = msg.request_id ?? null;
         setActions(msg.actions);
         if (msg.actions.length === 0 || msg.actions.every((a) => a.action_type === "DONE")) {
@@ -138,12 +143,15 @@ export default function App({
         }
         break;
       case "aborted":
+        setBusy(false);
+        setErrorMessage(null);
         setActions([]);
         setMode("idle");
         setStatusMessage(null);
         void safeSetClickThrough(true);
         break;
       case "error":
+        setBusy(false);
         setErrorMessage(msg.message ?? "Daemon error");
         break;
       case "status":
@@ -225,16 +233,20 @@ export default function App({
   const handleSubmitPrompt = useCallback(
     async (text: string) => {
       setErrorMessage(null);
-      setBusy(true);
       const reqId = makeRequestId();
       requestIdRef.current = reqId;
-      sendWsMessage({
+      const sent = sendWsMessage({
         type: "summon",
         request_id: reqId,
         prompt: text,
         provider: settings.defaultProvider,
         cursor,
       });
+      if (sent) {
+        setBusy(true);
+      } else if (!onSubmitPrompt) {
+        setErrorMessage("Daemon WebSocket is not connected");
+      }
       await onSubmitPrompt?.(text, settings.defaultProvider);
     },
     [cursor, onSubmitPrompt, sendWsMessage, settings.defaultProvider]
@@ -243,10 +255,9 @@ export default function App({
   const handleFollowUp = useCallback(
     async (question: string) => {
       setErrorMessage(null);
-      setBusy(true);
       const reqId = makeRequestId();
       requestIdRef.current = reqId;
-      sendWsMessage({
+      const sent = sendWsMessage({
         type: "summon",
         request_id: reqId,
         prompt: question,
@@ -254,6 +265,11 @@ export default function App({
         cursor,
         payload: { mode: "qa" },
       });
+      if (sent) {
+        setBusy(true);
+      } else if (!onFollowUp) {
+        setErrorMessage("Daemon WebSocket is not connected");
+      }
       await onFollowUp?.(question, settings.defaultProvider);
     },
     [cursor, onFollowUp, sendWsMessage, settings.defaultProvider]
@@ -261,20 +277,28 @@ export default function App({
 
   const handleSaveSettings = useCallback(
     (next: SettingsState) => {
-      setSettings(next);
-      onSaveSettings?.(next);
+      const merged: SettingsState = {
+        ...next,
+        training: trainingRef.current,
+      };
+      setSettings(merged);
+      onSaveSettings?.(merged);
     },
     [onSaveSettings]
   );
 
   const handleStartTraining = useCallback(async () => {
-    setSettings((prev) => ({
-      ...prev,
-      training: {
+    setSettings((prev) => {
+      const nextTraining = {
         ...prev.training,
-        status: "training",
-      },
-    }));
+        status: "training" as const,
+      };
+      trainingRef.current = nextTraining;
+      return {
+        ...prev,
+        training: nextTraining,
+      };
+    });
     await onStartTraining?.();
   }, [onStartTraining]);
 
