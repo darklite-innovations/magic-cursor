@@ -1,11 +1,16 @@
 import io
+import logging
 from pathlib import Path
 
 from PIL import Image
 import pytest
 import torch
 
-from magic_daemon.models.dataset import TrajectoryDataset, TrajectorySample
+from magic_daemon.models.dataset import (
+    TrajectoryDataset,
+    TrajectorySample,
+    sample_from_buffer_frame,
+)
 from magic_daemon.models.magic_policy import (
     MagicPolicyNet,
     PolicyInferenceEngine,
@@ -87,10 +92,21 @@ def test_inference_engine_loads_checkpoint_and_enforces_threshold(tmp_path: Path
     assert permissive_engine.predict(None, full_img, [0.0] * 16, "display-1") is None
 
 
-def test_dataset_builds_from_buffer_frames_and_pil_without_numpy():
+def _make_quadrant_png(width: int = 400, height: int = 400) -> bytes:
+    """Create a PNG with red top-left and blue bottom-right quadrants."""
+    img = Image.new("RGB", (width, height), (0, 255, 0))
+    img.paste((255, 0, 0), (0, 0, width // 2, height // 2))
+    img.paste((0, 0, 255), (width // 2, height // 2, width, height))
     buf = io.BytesIO()
-    Image.new("L", (320, 240), 128).save(buf, format="PNG")
-    png_bytes = buf.getvalue()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_dataset_builds_sequential_transitions_without_target_leakage():
+    png_bytes = _make_quadrant_png()
+    blue_buf = io.BytesIO()
+    Image.new("RGB", (400, 400), (0, 0, 255)).save(blue_buf, format="PNG")
+    blue_png = blue_buf.getvalue()
 
     frames = [
         BufferFrame(
@@ -98,12 +114,21 @@ def test_dataset_builds_from_buffer_frames_and_pil_without_numpy():
             app_name="Editor",
             window_title="main.py",
             monitor_id="display-0",
-            cursor=NormalizedPoint(x=0.25, y=0.75, monitor_id="display-0"),
+            cursor=NormalizedPoint(x=0.1, y=0.1, monitor_id="display-0"),
             image_bytes=png_bytes,
-            event_type="click",
+            event_type="move",
         ),
         BufferFrame(
             timestamp_ms=1050,
+            app_name="Editor",
+            window_title="main.py",
+            monitor_id="display-0",
+            cursor=NormalizedPoint(x=0.9, y=0.9, monitor_id="display-0"),
+            image_bytes=blue_png,
+            event_type="click",
+        ),
+        BufferFrame(
+            timestamp_ms=1100,
             app_name="Editor",
             window_title="main.py",
             monitor_id="display-0",
@@ -112,7 +137,7 @@ def test_dataset_builds_from_buffer_frames_and_pil_without_numpy():
             event_type="unknown_noise",
         ),
         BufferFrame(
-            timestamp_ms=1100,
+            timestamp_ms=1150,
             app_name="Editor",
             window_title="main.py",
             monitor_id="display-0",
@@ -123,23 +148,69 @@ def test_dataset_builds_from_buffer_frames_and_pil_without_numpy():
     ]
 
     dataset = TrajectoryDataset.from_buffer_frames(frames, history_dim=16)
+    # Transitions: (0 -> 1: click), (1 -> 2: skipped unknown_noise), (2 -> 3: scroll)
     assert len(dataset) == 2
 
     patch0, full0, hist0, act0, xy0 = dataset[0]
-    patch1, full1, hist1, act1, xy1 = dataset[1]
+    patch1, _, hist1, act1, xy1 = dataset[1]
     assert patch0.shape == (3, 96, 96)
     assert full0.shape == (3, 128, 128)
     assert hist0.shape == (16,)
-    assert torch.all(hist0 == 0.0)
-    assert hist1[-1] > 0.0
+    assert hist0[-1] > 0.0  # move recorded from frames[0]
+    assert hist1[-1] > 0.0  # click recorded from frames[1]
+
+    # Patch for transition (0 -> 1) MUST come from frames[0] around (0.1, 0.1) (red), NOT (0.9, 0.9) (blue)
+    assert patch0[0].mean() > 0.9 and patch0[2].mean() < 0.1
     assert int(act0.item()) == list(ActionType).index(ActionType.CLICK)
+    assert torch.allclose(xy0, torch.tensor([0.9, 0.9]))
+
+    # Patch for transition (2 -> 3) comes from frames[2] around (0.5, 0.5), predicting frames[3]
     assert int(act1.item()) == list(ActionType).index(ActionType.SCROLL)
-    assert torch.allclose(xy0, torch.tensor([0.25, 0.75]))
     assert torch.allclose(xy1, torch.tensor([0.8, 0.2]))
+
+    # Single-frame explicit prev_cursor crops at prev_cursor while supervising on frame.cursor
+    single = sample_from_buffer_frame(
+        BufferFrame(
+            timestamp_ms=1200,
+            app_name="Editor",
+            window_title="main.py",
+            monitor_id="display-0",
+            cursor=NormalizedPoint(x=0.9, y=0.9, monitor_id="display-0"),
+            image_bytes=png_bytes,
+            event_type="click",
+        ),
+        prev_cursor=NormalizedPoint(x=0.1, y=0.1, monitor_id="display-0"),
+    )
+    assert single is not None
+    assert single.patch[0].mean() > 0.9 and single.patch[2].mean() < 0.1
+    assert torch.allclose(single.target_xy, torch.tensor([0.9, 0.9]))
 
     tensor = pil_image_to_tensor(Image.new("L", (64, 32), 255), (96, 96))
     assert tensor.shape == (3, 96, 96)
     assert torch.allclose(tensor, torch.ones_like(tensor))
+
+
+def test_inference_engine_recovers_from_corrupted_or_incompatible_checkpoint(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir(parents=True)
+    bad_ckpt = ckpt_dir / "policy_latest.pt"
+    bad_ckpt.write_bytes(b"not a valid pytorch checkpoint")
+
+    img = Image.new("RGB", (128, 128))
+    with caplog.at_level(logging.WARNING):
+        engine = PolicyInferenceEngine(ckpt_dir, device="cpu", confidence_threshold=0.0)
+    assert engine.model is None
+    assert engine.checkpoint_path is None
+    assert engine.predict(img, img, [0.0] * 16, "display-0") is None
+    assert any("Failed to load policy checkpoint" in rec.message for rec in caplog.records)
+
+    # Incompatible payload (missing required keys / mismatched state_dict)
+    torch.save({"unexpected": 123}, bad_ckpt)
+    assert engine.reload() is False
+    assert engine.model is None
+    assert engine.predict(img, img, [0.0] * 16, "display-0") is None
 
 
 def test_trainer_rejects_empty_dataset_and_resolve_device(tmp_path: Path):

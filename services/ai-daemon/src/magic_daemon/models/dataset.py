@@ -83,9 +83,18 @@ def sample_from_buffer_frame(
     history_vec: Sequence[float] | Tensor | None = None,
     history_dim: int = 16,
     action_to_idx: dict[ActionType, int] | None = None,
+    *,
+    target_frame: BufferFrame | None = None,
+    prev_cursor: NormalizedPoint | None = None,
 ) -> TrajectorySample | None:
-    """Convert a BufferFrame into a TrajectorySample, or return None if unmappable/unreadable."""
-    action_type = map_event_to_action_type(frame.event_type)
+    """Convert a BufferFrame (or `(frame, target_frame)` transition) into a TrajectorySample.
+
+    When `target_frame` is provided, `frame`'s screenshot and `prev_cursor or frame.cursor`
+    form the input observation while `target_frame`'s event and cursor provide the supervision
+    target (preventing target-coordinate leakage into the input patch crop).
+    """
+    label_frame = target_frame if target_frame is not None else frame
+    action_type = map_event_to_action_type(label_frame.event_type)
     if action_type is None:
         return None
     mapping = action_to_idx if action_to_idx is not None else ACTION_TO_INDEX
@@ -101,7 +110,8 @@ def sample_from_buffer_frame(
     except (UnidentifiedImageError, OSError, ValueError):
         return None
 
-    patch_img = crop_cursor_patch(rgb_img, frame.cursor, PATCH_SIZE)
+    input_cursor = prev_cursor if prev_cursor is not None else frame.cursor
+    patch_img = crop_cursor_patch(rgb_img, input_cursor, PATCH_SIZE)
     patch_tensor = pil_image_to_tensor(patch_img, PATCH_SIZE)
     full_tensor = pil_image_to_tensor(rgb_img, FULL_SCREEN_SIZE)
 
@@ -117,8 +127,8 @@ def sample_from_buffer_frame(
 
     target_xy = torch.tensor(
         [
-            max(0.0, min(1.0, float(frame.cursor.x))),
-            max(0.0, min(1.0, float(frame.cursor.y))),
+            max(0.0, min(1.0, float(label_frame.cursor.x))),
+            max(0.0, min(1.0, float(label_frame.cursor.y))),
         ],
         dtype=torch.float32,
     )
@@ -157,24 +167,29 @@ class TrajectoryDataset(Dataset[tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]):
         history_dim: int = 16,
         action_to_idx: dict[ActionType, int] | None = None,
     ) -> TrajectoryDataset:
-        """Build a TrajectoryDataset from sequential BufferFrame records."""
+        """Build sequential `(frames[i] -> frames[i+1])` samples from BufferFrame records."""
         samples: list[TrajectorySample] = []
         past_actions: list[ActionType] = []
-        for frame in frames:
+        for idx in range(len(frames) - 1):
+            prev_frame = frames[idx]
+            next_frame = frames[idx + 1]
+            prev_action = map_event_to_action_type(prev_frame.event_type)
+            if prev_action is not None:
+                past_actions.append(prev_action)
+
             history_tensor = encode_action_history(
                 past_actions,
                 history_dim=history_dim,
                 action_to_idx=action_to_idx,
             )
             sample = sample_from_buffer_frame(
-                frame,
+                prev_frame,
                 history_vec=history_tensor,
                 history_dim=history_dim,
                 action_to_idx=action_to_idx,
+                target_frame=next_frame,
+                prev_cursor=prev_frame.cursor,
             )
             if sample is not None:
                 samples.append(sample)
-                mapped = map_event_to_action_type(frame.event_type)
-                if mapped is not None:
-                    past_actions.append(mapped)
         return cls(samples)

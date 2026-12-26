@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+import pickle
+import zipfile
 
 from PIL import Image
 import torch
 from torch import Tensor, nn
 
 from magic_daemon.protocol import ActionType, NormalizedPoint, ProposedAction
+
+logger = logging.getLogger(__name__)
 
 PATCH_SIZE: tuple[int, int] = (96, 96)
 FULL_SCREEN_SIZE: tuple[int, int] = (128, 128)
@@ -177,26 +182,42 @@ class PolicyInferenceEngine:
             self.checkpoint_path = None
             return False
 
-        payload = torch.load(ckpt_path, map_location=self.device, weights_only=True)
-        num_actions = int(payload["num_actions"])
-        history_dim = int(payload["history_dim"])
-        embed_dim = int(payload.get("embed_dim", 128))
+        try:
+            payload = torch.load(ckpt_path, map_location=self.device, weights_only=True)
+            num_actions = int(payload["num_actions"])
+            history_dim = int(payload["history_dim"])
+            embed_dim = int(payload.get("embed_dim", 128))
 
-        model = MagicPolicyNet(
-            num_actions=num_actions,
-            history_dim=history_dim,
-            embed_dim=embed_dim,
-        )
-        model.load_state_dict(payload["state_dict"])
-        model.to(self.device)
-        model.eval()
+            model = MagicPolicyNet(
+                num_actions=num_actions,
+                history_dim=history_dim,
+                embed_dim=embed_dim,
+            )
+            model.load_state_dict(payload["state_dict"])
+            model.to(self.device)
+            model.eval()
 
-        action_names = payload.get("action_names")
-        if isinstance(action_names, list) and len(action_names) == num_actions:
-            self.action_order = tuple(ActionType(name) for name in action_names)
-        else:
-            self.action_order = DEFAULT_ACTION_ORDER[:num_actions]
+            action_names = payload.get("action_names")
+            if isinstance(action_names, list) and len(action_names) == num_actions:
+                action_order = tuple(ActionType(name) for name in action_names)
+            else:
+                action_order = DEFAULT_ACTION_ORDER[:num_actions]
+        except (
+            OSError,
+            EOFError,
+            RuntimeError,
+            KeyError,
+            ValueError,
+            TypeError,
+            pickle.UnpicklingError,
+            zipfile.BadZipFile,
+        ) as exc:
+            logger.warning("Failed to load policy checkpoint %s: %s", ckpt_path, exc)
+            self.model = None
+            self.checkpoint_path = None
+            return False
 
+        self.action_order = action_order
         self.model = model
         self.checkpoint_path = ckpt_path
         return True
