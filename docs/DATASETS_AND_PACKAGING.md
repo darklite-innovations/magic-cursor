@@ -38,6 +38,29 @@ All datasets below are publicly hosted on Hugging Face and can be streamed/conve
 2. **Add multi-step behavior:** Stream subsets of **AgentNet** (desktop) and **Mind2Web** (web) into JSONL manifests (`image_path`, `action_type`, `target_xy` or `bbox`, `prev_xy`).
 3. **Continuously personalize:** Every non-excluded safe action executed through Magic Pointer automatically appends to the rolling buffer via `_record_teacher_frame`; call `POST /train` to refine weights and hot-reload locally.
 
+### Fetching & Smoke-Testing via `scripts/fetch_dataset.py`
+Use the bounded-memory CLI to list curated datasets, generate a tiny offline synthetic demo dataset, stream rows from the free Hugging Face Datasets Server API (no API keys required), or run a 1-epoch CPU smoke train:
+
+```bash
+# List curated datasets, repos, sizes, licenses, commercial flags, and tiers
+python services/ai-daemon/scripts/fetch_dataset.py --list
+
+# Offline synthetic UI dataset + 1-epoch CPU smoke train (<1 MB, <2 s)
+python services/ai-daemon/scripts/fetch_dataset.py \
+  --dataset demo \
+  --max-samples 24 \
+  --verify-train
+
+# Stream a disk-bounded slice from Hugging Face (refuses if free disk < --min-free-mb)
+python services/ai-daemon/scripts/fetch_dataset.py \
+  --dataset omniact \
+  --max-samples 500 \
+  --max-disk-mb 512 \
+  --min-free-mb 1024
+```
+
+Pass `--out-dir <path>` to override the default `~/.local/share/magic-pointer/datasets/<dataset>`, `--download-images` to cache referenced image URLs under `<out-dir>/images/` (still bounded by `--max-disk-mb`), and `--checkpoint-dir <path>` to choose where `--verify-train` saves `policy_latest.pt`.
+
 ---
 
 ## 3. Cross-Platform Installation Matrix
