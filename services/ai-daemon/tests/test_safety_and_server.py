@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import asyncio
+import threading
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
@@ -233,13 +233,16 @@ def test_websocket_auth_exclusion_safety_and_abort():
         assert app.state.abort_event.is_set()
 
 
-@pytest.mark.asyncio
-async def test_websocket_abort_cancels_inflight_summon():
-    started = asyncio.Event()
+def test_websocket_abort_cancels_inflight_summon():
+    started = threading.Event()
+    finished = threading.Event()
 
     async def slow_route(prompt, provider, patch_img, full_img, history, cursor, abort_event, **kwargs):
         started.set()
-        await abort_event.wait()
+        try:
+            await abort_event.wait()
+        finally:
+            finished.set()
         return []
 
     router = AsyncMock()
@@ -259,10 +262,52 @@ async def test_websocket_abort_cancels_inflight_summon():
                 "cursor": {"x": 0.2, "y": 0.2, "monitor_id": "d0"},
             }
         )
+        assert started.wait(timeout=2.0)
+        assert started.is_set()
         ws.send_json({"type": "abort", "request_id": "req-slow"})
         msg1 = ServerMessage.model_validate(ws.receive_json())
         assert msg1.type == "aborted"
         assert app.state.abort_event.is_set()
+        assert finished.wait(timeout=2.0)
+
+
+def test_http_abort_cancels_inflight_ws_summon():
+    started = threading.Event()
+    finished = threading.Event()
+
+    async def slow_route(prompt, provider, patch_img, full_img, history, cursor, abort_event, **kwargs):
+        started.set()
+        try:
+            await abort_event.wait()
+        finally:
+            finished.set()
+        return []
+
+    router = AsyncMock()
+    router.route.side_effect = slow_route
+    app = create_app("ws-secret", router, ExclusionRules([], []))
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws?token=ws-secret") as ws:
+        ws.send_json(
+            {
+                "type": "summon",
+                "request_id": "req-http-abort",
+                "prompt": "run long task",
+                "provider": "openclaw",
+                "app_name": "Code",
+                "window_title": "main.py",
+                "cursor": {"x": 0.2, "y": 0.2, "monitor_id": "d0"},
+            }
+        )
+        assert started.wait(timeout=2.0)
+        assert started.is_set()
+        abort_res = client.post("/abort", headers={"Authorization": "Bearer ws-secret"})
+        assert abort_res.status_code == 200
+        msg1 = ServerMessage.model_validate(ws.receive_json())
+        assert msg1.type == "aborted"
+        assert msg1.request_id == "req-http-abort"
+        assert finished.wait(timeout=2.0)
 
 
 def test_loopback_binding_and_ws_qa_and_malformed_json():

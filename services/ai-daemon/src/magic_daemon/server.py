@@ -194,29 +194,9 @@ def create_app(
 
         async def run_summon_task(msg: ClientMessage) -> None:
             try:
-                if not msg.prompt or msg.cursor is None:
-                    await send_msg(
-                        ServerMessage(
-                            type="error",
-                            request_id=msg.request_id,
-                            message="summon requires prompt and cursor",
-                        )
-                    )
-                    return
-
+                assert msg.prompt is not None and msg.cursor is not None
                 app_name = msg.app_name or ""
                 window_title = msg.window_title or ""
-                if is_excluded(app_name, window_title, rules):
-                    await send_msg(
-                        ServerMessage(
-                            type="error",
-                            request_id=msg.request_id,
-                            message="Active application or window title is excluded from AI processing",
-                        )
-                    )
-                    return
-
-                app.state.abort_event.clear()
                 patch_img, full_img = _decode_screenshot(msg.screenshot_b64, msg.cursor)
                 history = msg.payload.get("history", [0.0] * 16)
                 mode = msg.payload.get("mode", "auto")
@@ -309,10 +289,29 @@ def create_app(
                         )
                     )
                 elif msg.type == "summon":
+                    if not msg.prompt or msg.cursor is None:
+                        await send_msg(
+                            ServerMessage(
+                                type="error",
+                                request_id=msg.request_id,
+                                message="summon requires prompt and cursor",
+                            )
+                        )
+                        continue
+                    if is_excluded(msg.app_name or "", msg.window_title or "", rules):
+                        await send_msg(
+                            ServerMessage(
+                                type="error",
+                                request_id=msg.request_id,
+                                message="Active application or window title is excluded from AI processing",
+                            )
+                        )
+                        continue
                     if active_task is not None and not active_task.done():
                         active_task.cancel()
                         with suppress(asyncio.CancelledError):
                             await active_task
+                    app.state.abort_event.clear()
                     active_task = asyncio.create_task(run_summon_task(msg))
                 elif msg.type == "confirm":
                     req_key = msg.request_id or "__default__"
