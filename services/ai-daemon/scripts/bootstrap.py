@@ -65,6 +65,22 @@ def _venv_python_path(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+def _is_venv_ready(venv_python: Path) -> bool:
+    """Return True if venv_python exists, is executable, and can import magic_daemon."""
+    if not (venv_python.is_file() and os.access(venv_python, os.X_OK)):
+        return False
+    try:
+        res = subprocess.run(
+            [str(venv_python), "-c", "import magic_daemon"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def ensure_venv(venv_dir: Path, custom_python: Path | None = None) -> Path:
     """Ensure a ready Python interpreter, respecting custom_python or bootstrapping with uv."""
     if custom_python is not None:
@@ -75,15 +91,17 @@ def ensure_venv(venv_dir: Path, custom_python: Path | None = None) -> Path:
         return custom_python
 
     venv_python = _venv_python_path(venv_dir)
-    if venv_python.is_file() and os.access(venv_python, os.X_OK):
+    if _is_venv_ready(venv_python):
         return venv_python
 
     uv_bin = shutil.which("uv")
     if not uv_bin:
         raise RuntimeError("uv executable not found on PATH; cannot bootstrap AI daemon environment")
 
+    created_venv = not (venv_python.is_file() and os.access(venv_python, os.X_OK))
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([uv_bin, "venv", str(venv_dir)], check=True)
+    if created_venv:
+        subprocess.run([uv_bin, "venv", str(venv_dir)], check=True)
 
     install_cmd = [
         uv_bin,
@@ -102,7 +120,12 @@ def ensure_venv(venv_dir: Path, custom_python: Path | None = None) -> Path:
             ]
         )
     install_cmd.extend(["-e", str(_PROJECT_ROOT)])
-    subprocess.run(install_cmd, check=True)
+    try:
+        subprocess.run(install_cmd, check=True)
+    except Exception:
+        if created_venv:
+            shutil.rmtree(venv_dir, ignore_errors=True)
+        raise
     return venv_python
 
 

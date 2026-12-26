@@ -108,3 +108,69 @@ def test_ensure_venv_bootstraps_with_uv_when_missing(tmp_path: Path, monkeypatch
     assert len(calls) == 2
     assert calls[0][:2] == ["/usr/local/bin/uv", "venv"]
     assert calls[1][:3] == ["/usr/local/bin/uv", "pip", "install"]
+
+
+def test_ensure_venv_recovers_from_half_bootstrapped_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    venv_dir = tmp_path / ".venv"
+    py_path = venv_dir / "bin" / "python"
+    py_path.parent.mkdir(parents=True, exist_ok=True)
+    py_path.write_text("#!/bin/sh\n")
+    py_path.chmod(0o755)
+
+    installed = False
+    uv_calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return "/usr/local/bin/uv" if name == "uv" else None
+
+    def fake_run(cmd: list[str], check: bool = False, **kwargs) -> subprocess.CompletedProcess:
+        nonlocal installed
+        if cmd[0] == str(py_path) and cmd[1:3] == ["-c", "import magic_daemon"]:
+            return subprocess.CompletedProcess(cmd, 0 if installed else 1)
+        uv_calls.append(cmd)
+        if cmd[1:3] == ["pip", "install"]:
+            installed = True
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("scripts.bootstrap.shutil.which", fake_which)
+    monkeypatch.setattr("scripts.bootstrap.subprocess.run", fake_run)
+
+    # Half-bootstrapped venv: bin/python exists, but magic_daemon is not importable yet.
+    result = ensure_venv(venv_dir)
+    assert result == py_path
+    assert len(uv_calls) == 1
+    assert uv_calls[0][:3] == ["/usr/local/bin/uv", "pip", "install"]
+
+    # Second call: magic_daemon is now importable, so ensure_venv returns early without invoking uv.
+    uv_calls.clear()
+    assert ensure_venv(venv_dir) == py_path
+    assert uv_calls == []
+
+
+def test_ensure_venv_cleans_up_newly_created_venv_on_install_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def fake_which(name: str) -> str | None:
+        return "/usr/local/bin/uv" if name == "uv" else None
+
+    def fake_run(cmd: list[str], check: bool = False, **kwargs) -> subprocess.CompletedProcess:
+        if cmd[1] == "venv":
+            venv_path = Path(cmd[2])
+            py_path = venv_path / "bin" / "python"
+            py_path.parent.mkdir(parents=True, exist_ok=True)
+            py_path.write_text("#!/bin/sh\n")
+            py_path.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[1:3] == ["pip", "install"]:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("scripts.bootstrap.shutil.which", fake_which)
+    monkeypatch.setattr("scripts.bootstrap.subprocess.run", fake_run)
+
+    venv_dir = tmp_path / ".venv"
+    with pytest.raises(subprocess.CalledProcessError):
+        ensure_venv(venv_dir)
+    assert not venv_dir.exists()
