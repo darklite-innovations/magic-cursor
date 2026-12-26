@@ -1,0 +1,21 @@
+# Python / uv
+.venv/
+uv.lock
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Rust / Tauri
+node_modules/
+target/
+dist/
+
+# Magic Pointer artifacts & secrets
+*.pt
+*.ckpt
+buffer_data/
+.env
+.env.*
