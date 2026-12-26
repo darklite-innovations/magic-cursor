@@ -1,7 +1,9 @@
 import asyncio
 import base64
+import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -287,3 +289,230 @@ async def test_provider_adapters_with_mocked_clients(tmp_path: Path, monkeypatch
     monkeypatch.delenv("MAGIC_POINTER_GEMINI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="Missing API key"):
         await GeminiAdapter(vault=vault).plan_or_answer("hi", None, cursor)
+
+
+@pytest.mark.asyncio
+async def test_openclaw_bridge_default_grace_and_kills_process_tree(tmp_path: Path):
+    default_bridge = OpenClawBridge()
+    assert default_bridge.terminate_grace_seconds == pytest.approx(0.03)
+    assert default_bridge.terminate_grace_seconds < 0.05
+
+    child_pid_file = tmp_path / "child.pid"
+    # Parent spawns a detached-pipe child (both ignoring SIGTERM) to verify process-group SIGKILL
+    parent_script = (
+        "import pathlib, signal, subprocess, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "child_code = \"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)\"; "
+        "child = subprocess.Popen([sys.executable, '-c', child_code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid)); "
+        "time.sleep(30)"
+    )
+    bridge = OpenClawBridge(command=[sys.executable, "-c", parent_script])
+    abort_event = asyncio.Event()
+    task = asyncio.create_task(bridge.run_task("spawn tree", abort_event))
+
+    deadline = time.monotonic() + 2.0
+    while not child_pid_file.exists() or not child_pid_file.read_text().strip():
+        assert time.monotonic() < deadline, "Child process did not start in time"
+        await asyncio.sleep(0.01)
+
+    child_pid = int(child_pid_file.read_text().strip())
+    abort_start = time.monotonic()
+    abort_event.set()
+    result = await asyncio.wait_for(task, timeout=1.0)
+    abort_elapsed = time.monotonic() - abort_start
+
+    assert result == []
+    assert abort_elapsed < 0.2
+
+    # Wait briefly for OS to reap the SIGKILLed child process
+    reap_deadline = time.monotonic() + 0.5
+    while time.monotonic() < reap_deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail(f"Child process {child_pid} survived process-group termination")
+
+
+def test_byok_adapters_rebuild_client_on_runtime_key_or_base_url_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    vault = SecretVault(service_name="magic-pointer-refresh-test", fallback_path=tmp_path / "secrets.enc")
+    monkeypatch.setattr("magic_daemon.agents.base.keyring.set_password", MagicMock(side_effect=KeyringError("locked")))
+    monkeypatch.setattr("magic_daemon.agents.base.keyring.get_password", MagicMock(side_effect=KeyringError("locked")))
+
+    created_gemini: list[str] = []
+    created_openai: list[tuple[str, str | None]] = []
+    created_claude: list[str] = []
+
+    def fake_gemini_client(*, api_key: str):
+        obj = SimpleNamespace(api_key=api_key)
+        created_gemini.append(api_key)
+        return obj
+
+    def fake_openai_client(*, api_key: str, base_url: str | None = None):
+        obj = SimpleNamespace(api_key=api_key, base_url=base_url)
+        created_openai.append((api_key, base_url))
+        return obj
+
+    def fake_claude_client(*, api_key: str):
+        obj = SimpleNamespace(api_key=api_key)
+        created_claude.append(api_key)
+        return obj
+
+    monkeypatch.setattr("magic_daemon.agents.providers.genai.Client", fake_gemini_client)
+    monkeypatch.setattr("magic_daemon.agents.providers.openai.AsyncOpenAI", fake_openai_client)
+    monkeypatch.setattr("magic_daemon.agents.providers.anthropic.AsyncAnthropic", fake_claude_client)
+
+    # GeminiAdapter
+    vault.set_key("gemini", "gem-key-1")
+    gemini = GeminiAdapter(vault=vault)
+    g1 = gemini._get_client()
+    g2 = gemini._get_client()
+    assert g1 is g2
+    assert g1.api_key == "gem-key-1"
+
+    vault.set_key("gemini", "gem-key-2")
+    g3 = gemini._get_client()
+    assert g3 is not g1
+    assert g3.api_key == "gem-key-2"
+    assert created_gemini == ["gem-key-1", "gem-key-2"]
+
+    # OpenAIAdapter (key update + base_url update)
+    vault.set_key("openai", "oai-key-1")
+    oai = OpenAIAdapter(vault=vault, base_url="https://api.example.com/v1")
+    o1 = oai._get_client()
+    assert oai._get_client() is o1
+    assert o1.api_key == "oai-key-1"
+
+    vault.set_key("openai", "oai-key-2")
+    o2 = oai._get_client()
+    assert o2 is not o1
+    assert o2.api_key == "oai-key-2"
+
+    oai.base_url = "https://api.other.example.com/v1"
+    o3 = oai._get_client()
+    assert o3 is not o2
+    assert o3.base_url == "https://api.other.example.com/v1"
+    assert created_openai == [
+        ("oai-key-1", "https://api.example.com/v1"),
+        ("oai-key-2", "https://api.example.com/v1"),
+        ("oai-key-2", "https://api.other.example.com/v1"),
+    ]
+
+    # ClaudeAdapter
+    vault.set_key("claude", "ant-key-1")
+    claude = ClaudeAdapter(vault=vault)
+    c1 = claude._get_client()
+    assert claude._get_client() is c1
+    vault.set_key("claude", "ant-key-2")
+    c2 = claude._get_client()
+    assert c2 is not c1
+    assert c2.api_key == "ant-key-2"
+    assert created_claude == ["ant-key-1", "ant-key-2"]
+
+
+@pytest.mark.asyncio
+async def test_router_bypasses_local_policy_for_qa_and_respects_mode():
+    local_action = ProposedAction(
+        action_type=ActionType.CLICK,
+        target=NormalizedPoint(x=0.3, y=0.4, monitor_id="d0"),
+        confidence=0.95,
+        risk_level="safe",
+        reason="Local policy confident",
+    )
+    mock_policy = MagicMock(spec=PolicyInferenceEngine)
+    mock_policy.predict.return_value = local_action
+
+    qa_answer = [
+        ProposedAction(
+            action_type=ActionType.ANSWER,
+            text="That is a submit button.",
+            confidence=1.0,
+            risk_level="safe",
+            reason="Q&A",
+        )
+    ]
+    mock_adapter = AsyncMock()
+    mock_adapter.plan_or_answer.return_value = qa_answer
+
+    router = HybridRouter(
+        local_policy=mock_policy,
+        adapters={"gemini": mock_adapter},
+        openclaw=OpenClawBridge(),
+    )
+    img = Image.new("RGB", (64, 64), (10, 20, 30))
+    cursor = NormalizedPoint(x=0.5, y=0.5, monitor_id="d0")
+
+    # 1. Q&A prompts with screen context in auto mode bypass local_policy.predict
+    for qa_prompt in (
+        "explain this error",
+        "what is highlighted here",
+        "why is the build failing",
+        "how do I export this",
+        "summarize the screen",
+        "describe this dialog",
+        "is the download complete?",
+    ):
+        mock_policy.predict.reset_mock()
+        mock_adapter.plan_or_answer.reset_mock()
+        actions = await router.route(qa_prompt, "gemini", img, img, [0.0] * 16, cursor, asyncio.Event())
+        assert actions == qa_answer
+        mock_policy.predict.assert_not_called()
+        mock_adapter.plan_or_answer.assert_awaited_once()
+        _, passed_screen_b64, _ = mock_adapter.plan_or_answer.call_args.args
+        assert passed_screen_b64 is not None
+
+    # 2. Explicit mode="qa" bypasses local policy even for imperative wording
+    mock_policy.predict.reset_mock()
+    mock_adapter.plan_or_answer.reset_mock()
+    actions = await router.route(
+        "click save",
+        "gemini",
+        img,
+        img,
+        [0.0] * 16,
+        cursor,
+        asyncio.Event(),
+        mode="qa",
+    )
+    assert actions == qa_answer
+    mock_policy.predict.assert_not_called()
+    mock_adapter.plan_or_answer.assert_awaited_once()
+
+    # 3. Explicit mode="action" routes through local policy even for question wording
+    mock_policy.predict.reset_mock()
+    mock_adapter.plan_or_answer.reset_mock()
+    actions = await router.route(
+        "explain this?",
+        "gemini",
+        img,
+        img,
+        [0.0] * 16,
+        cursor,
+        asyncio.Event(),
+        mode="action",
+    )
+    assert actions == [local_action]
+    mock_policy.predict.assert_called_once()
+    mock_adapter.plan_or_answer.assert_not_awaited()
+
+    # 4. Action prompt containing question word mid-sentence still uses local policy in auto mode
+    mock_policy.predict.reset_mock()
+    mock_adapter.plan_or_answer.reset_mock()
+    actions = await router.route(
+        "click the describe button",
+        "gemini",
+        img,
+        img,
+        [0.0] * 16,
+        cursor,
+        asyncio.Event(),
+    )
+    assert actions == [local_action]
+    mock_policy.predict.assert_called_once()
+    mock_adapter.plan_or_answer.assert_not_awaited()

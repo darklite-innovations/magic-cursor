@@ -48,7 +48,27 @@ def _resolve_api_key(
     return None
 
 
-class GeminiAdapter(AgentAdapter):
+class _BYOKClientAdapter(AgentAdapter):
+    """Shared BYOK key-resolution and runtime client-cache invalidation support."""
+
+    provider_name: str
+    vault: SecretVault | None
+    require_api_key: bool = True
+    _explicit_api_key: str | None
+    _client: Any
+    _injected_client: bool
+    _client_key: str | None
+
+    def _resolve_api_key(self) -> str | None:
+        return _resolve_api_key(
+            self.provider_name,
+            self._explicit_api_key,
+            self.vault,
+            required=self.require_api_key,
+        )
+
+
+class GeminiAdapter(_BYOKClientAdapter):
     """BYOK adapter backed by the official google-genai async client."""
 
     def __init__(
@@ -61,13 +81,19 @@ class GeminiAdapter(AgentAdapter):
         self.provider_name = "gemini"
         self.model = model
         self.vault = vault
+        self.require_api_key = True
         self._explicit_api_key = api_key
         self._client = client
+        self._injected_client = client is not None
+        self._client_key: str | None = None
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            key = _resolve_api_key(self.provider_name, self._explicit_api_key, self.vault, required=True)
+        if self._injected_client:
+            return self._client
+        key = self._resolve_api_key()
+        if self._client is None or key != self._client_key:
             self._client = genai.Client(api_key=key)
+            self._client_key = key
         return self._client
 
     async def plan_or_answer(
@@ -95,7 +121,7 @@ class GeminiAdapter(AgentAdapter):
         return parse_agent_response(getattr(response, "text", None), cursor)
 
 
-class OpenAIAdapter(AgentAdapter):
+class OpenAIAdapter(_BYOKClientAdapter):
     """BYOK adapter backed by openai.AsyncOpenAI."""
 
     def __init__(
@@ -115,19 +141,25 @@ class OpenAIAdapter(AgentAdapter):
         self.require_api_key = require_api_key
         self._explicit_api_key = api_key
         self._client = client
+        self._injected_client = client is not None
+        self._client_key: str | None = None
+        self._client_base_url: str | None = None
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            key = _resolve_api_key(
-                self.provider_name,
-                self._explicit_api_key,
-                self.vault,
-                required=self.require_api_key,
-            )
+        if self._injected_client:
+            return self._client
+        key = self._resolve_api_key() or "local-no-key"
+        if (
+            self._client is None
+            or key != self._client_key
+            or self.base_url != self._client_base_url
+        ):
             self._client = openai.AsyncOpenAI(
-                api_key=key or "local-no-key",
+                api_key=key,
                 base_url=self.base_url,
             )
+            self._client_key = key
+            self._client_base_url = self.base_url
         return self._client
 
     async def plan_or_answer(
@@ -185,7 +217,7 @@ class CustomOpenAICompatAdapter(OpenAIAdapter):
         )
 
 
-class ClaudeAdapter(AgentAdapter):
+class ClaudeAdapter(_BYOKClientAdapter):
     """BYOK adapter backed by anthropic.AsyncAnthropic."""
 
     def __init__(
@@ -200,13 +232,19 @@ class ClaudeAdapter(AgentAdapter):
         self.model = model
         self.vault = vault
         self.max_tokens = max_tokens
+        self.require_api_key = True
         self._explicit_api_key = api_key
         self._client = client
+        self._injected_client = client is not None
+        self._client_key: str | None = None
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            key = _resolve_api_key(self.provider_name, self._explicit_api_key, self.vault, required=True)
+        if self._injected_client:
+            return self._client
+        key = self._resolve_api_key()
+        if self._client is None or key != self._client_key:
             self._client = anthropic.AsyncAnthropic(api_key=key)
+            self._client_key = key
         return self._client
 
     async def plan_or_answer(

@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import os
+import signal
+from typing import Any
 
 from magic_daemon.agents.base import parse_agent_response
 from magic_daemon.protocol import NormalizedPoint, ProposedAction
@@ -18,23 +21,35 @@ class OpenClawBridge:
     def __init__(
         self,
         command: list[str] | None = None,
-        terminate_grace_seconds: float = 0.2,
+        terminate_grace_seconds: float = 0.03,
     ) -> None:
         self.command = list(command) if command is not None else ["openclaw", "run"]
         if not self.command:
             raise ValueError("command must not be empty")
         self.terminate_grace_seconds = float(terminate_grace_seconds)
 
+    def _signal_process_tree(self, proc: asyncio.subprocess.Process, *, force: bool) -> None:
+        if os.name == "posix":
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except ProcessLookupError:
+                pass
+        with suppress(ProcessLookupError):
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+
     async def _terminate_process(self, proc: asyncio.subprocess.Process) -> None:
         if proc.returncode is not None:
             return
-        with suppress(ProcessLookupError):
-            proc.terminate()
+        self._signal_process_tree(proc, force=False)
         try:
             await asyncio.wait_for(proc.wait(), timeout=self.terminate_grace_seconds)
         except asyncio.TimeoutError:
-            with suppress(ProcessLookupError):
-                proc.kill()
+            self._signal_process_tree(proc, force=True)
             with suppress(ProcessLookupError):
                 await proc.wait()
 
@@ -48,11 +63,17 @@ class OpenClawBridge:
         if abort_event.is_set():
             return []
 
+        spawn_kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "posix":
+            spawn_kwargs["start_new_session"] = True
+
         proc = await asyncio.create_subprocess_exec(
             *self.command,
             prompt,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            **spawn_kwargs,
         )
 
         comm_task = asyncio.create_task(proc.communicate())
